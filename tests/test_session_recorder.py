@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,7 +22,11 @@ from nlab.hardware.digitizer.dma import (
 )
 from nlab.hardware.digitizer.iio_listmode import IIO_LM_EVENT_DTYPE
 from nlab.session.recorder import SessionRecorder
-from nlab.session.replay import SessionReplay
+from nlab.session.replay import (
+    CoincidenceReplaySource,
+    RecordedCoincidenceRun,
+    SessionReplay,
+)
 from nlab.ui.ui_main_window import Ui_MainWindow
 from nlab.workers.current_monitor_worker import CurrentSample, CurrentSampleBatch
 from nlab.workers.mca_worker import MCAReadback
@@ -328,3 +333,97 @@ def test_replay_rejects_unknown_session_schema(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="unsupported session format_version"):
         SessionReplay(path, verify_hashes=False)
+
+
+def test_replay_reports_each_recorded_coincidence_run_and_its_outcome(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "runs.nlab-session"
+    recorder = SessionRecorder(path, {}, application_version="test")
+    recorder.record_timeline(
+        "coincidence_observation",
+        "coincidence",
+        {"state": "already_active", "coverage": "partial"},
+    )
+    recorder.record_timeline(
+        "coincidence_finished",
+        "coincidence",
+        {"session_id": "first", "status": "complete", "error": None},
+    )
+    recorder.record_timeline("coincidence_started", "coincidence", {"session_id": "second"})
+    recorder.record_timeline(
+        "coincidence_finished",
+        "coincidence",
+        {"session_id": "second", "status": "failed", "error": "CH0 continuity gap"},
+    )
+    recorder.record_timeline("coincidence_started", "coincidence", {"session_id": "third"})
+    recorder.stop()
+    replay = SessionReplay(path)
+
+    runs = replay.coincidence_runs()
+    source = replay.coincidence_source((2, 3))
+
+    # One run per replayed interval, in timeline order.
+    assert len(runs) == len(replay.coincidence_intervals()) == 3
+    assert runs == [
+        RecordedCoincidenceRun("first", "complete", None, "partial"),
+        RecordedCoincidenceRun("second", "failed", "CH0 continuity gap", "full"),
+        RecordedCoincidenceRun("third", "incomplete", None, "full"),
+    ]
+    assert source.path == path
+    assert source.session_id == replay.manifest["session_id"]
+    assert source.channels == (2, 3)
+    assert source.status == "failed"
+    assert source.error == "CH0 continuity gap"
+    metadata = source.metadata()
+    assert metadata["integrity"] == "verified"
+    assert metadata["coincidence_runs"] == [
+        {"session_id": "first", "status": "complete", "error": None, "coverage": "partial"},
+        {
+            "session_id": "second",
+            "status": "failed",
+            "error": "CH0 continuity gap",
+            "coverage": "full",
+        },
+        {"session_id": "third", "status": "incomplete", "error": None, "coverage": "full"},
+    ]
+
+
+_COMPLETE_RUN = RecordedCoincidenceRun("run", "complete", None, "full")
+
+
+@pytest.mark.parametrize(
+    ("changes", "status"),
+    [
+        ({}, "complete"),
+        ({"runs": ()}, "unknown"),
+        ({"capture_complete": False}, "incomplete"),
+        ({"integrity": "invalid"}, "incomplete"),
+        ({"runs": (RecordedCoincidenceRun("run", "complete", None, "partial"),)}, "incomplete"),
+        ({"runs": (RecordedCoincidenceRun("run", "incomplete", None, "full"),)}, "incomplete"),
+        ({"runs": (RecordedCoincidenceRun("run", "unknown", None, "full"),)}, "unknown"),
+        (
+            {
+                "capture_complete": False,
+                "runs": (_COMPLETE_RUN, RecordedCoincidenceRun("b", "failed", "gap", "full")),
+            },
+            "failed",
+        ),
+    ],
+)
+def test_replayed_coincidence_status_is_never_better_than_the_recording(
+    changes: dict[str, object], status: str,
+) -> None:
+    source = CoincidenceReplaySource(
+        path=Path("session.nlab-session"),
+        session_id="bundle",
+        started_utc=None,
+        finished_utc=None,
+        capture_complete=True,
+        integrity="verified",
+        integrity_reasons=(),
+        channels=(0, 1),
+        runs=(_COMPLETE_RUN,),
+    )
+
+    assert replace(source, **changes).status == status

@@ -312,7 +312,14 @@ class SessionReplayCoordinator(QObject):
             if set(channels).issubset(event_channels):
                 try:
                     settings, display_settings = replay.coincidence_settings(channels)
-                    coincidence.begin_session_replay(settings, display_settings)
+                    # Exports of the replayed matrix name this bundle, never
+                    # the coincidence measurement last run in this window.
+                    source_reader = getattr(replay, "coincidence_source", None)
+                    coincidence.begin_session_replay(
+                        settings,
+                        display_settings,
+                        source=source_reader(channels) if source_reader is not None else None,
+                    )
                 except Exception as exc:
                     log.warning(
                         "Coincidence session replay is unavailable: %s",

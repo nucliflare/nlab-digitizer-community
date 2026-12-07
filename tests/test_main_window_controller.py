@@ -1332,6 +1332,37 @@ def test_analysis_replay_feeds_recorded_events_to_psd_and_coincidence(
     controller._session_replayer._session_analysis_replay_timer.start.assert_called_once_with(100)
 
 
+def test_analysis_replay_names_the_replayed_session_to_coincidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controller = _bare_controller()
+    monkeypatch.setattr(replay_module, "SessionAnalysisReplayThread", Mock())
+    controller._session_replayer._session_analysis_replay_timer = SimpleNamespace(start=Mock())
+    coincidence = SimpleNamespace(begin_session_replay=Mock())
+    controller._psd_controllers = []
+    controller._mca_controllers = [SimpleNamespace(channel=0), SimpleNamespace(channel=1)]
+    controller._coincidence_controller = coincidence
+    source = object()
+    replay = SimpleNamespace(
+        mca_readbacks=Mock(return_value=[]),
+        mca_event_batches=Mock(
+            return_value=[
+                McaReplayBatch(channel, 0, 100, np.array([1], dtype=np.int16))
+                for channel in (0, 1)
+            ]
+        ),
+        configuration_snapshot=Mock(return_value={}),
+        coincidence_settings=Mock(return_value=(object(), {})),
+        coincidence_source=Mock(return_value=source),
+        manifest={"started_monotonic_ns": 100},
+    )
+
+    controller._session_replayer._start_session_analysis_replay(replay)
+
+    replay.coincidence_source.assert_called_once_with((0, 1))
+    assert coincidence.begin_session_replay.call_args.kwargs["source"] is source
+
+
 def test_analysis_replay_only_presents_latest_worker_snapshot() -> None:
     controller = _bare_controller()
     controller._session_replayer._session_replay = object()

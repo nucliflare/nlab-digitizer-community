@@ -6,7 +6,7 @@ import hashlib
 import heapq
 import json
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -104,6 +104,74 @@ class McaReplayBatch:
         events = np.asarray(self.events, dtype=IIO_LM_EVENT_DTYPE).reshape(-1)
         immutable = np.frombuffer(bytes(events.tobytes()), dtype=IIO_LM_EVENT_DTYPE)
         object.__setattr__(self, "events", immutable)
+
+
+@dataclass(frozen=True)
+class RecordedCoincidenceRun:
+    """One coincidence measurement as the session timeline recorded it.
+
+    ``status`` is the measurement's own final status (``complete`` or
+    ``failed``), or ``incomplete`` when the recording ended before it finished.
+    ``coverage`` is ``partial`` when the recording began during the run.
+    """
+
+    session_id: str | None
+    status: str
+    error: str | None
+    coverage: str
+
+
+@dataclass(frozen=True)
+class CoincidenceReplaySource:
+    """Identity and recorded outcome of a session whose coincidence data is replayed."""
+
+    path: Path
+    session_id: str | None
+    started_utc: str | None
+    finished_utc: str | None
+    capture_complete: bool
+    integrity: str
+    integrity_reasons: tuple[str, ...]
+    channels: tuple[int, int]
+    runs: tuple[RecordedCoincidenceRun, ...]
+
+    @property
+    def status(self) -> str:
+        """Recorded outcome of the replayed data; never better than the capture."""
+        statuses = {run.status for run in self.runs}
+        if "failed" in statuses:
+            return "failed"
+        if (
+            not self.capture_complete
+            or self.integrity != "verified"
+            or "incomplete" in statuses
+            or any(run.coverage != "full" for run in self.runs)
+        ):
+            return "incomplete"
+        # Bundles without coincidence markers carry no measurement outcome.
+        return "complete" if statuses == {"complete"} else "unknown"
+
+    @property
+    def error(self) -> str | None:
+        errors = [run.error for run in self.runs if run.error]
+        return "; ".join(errors) if errors else None
+
+    def metadata(self) -> dict[str, object]:
+        return {
+            "path": str(self.path),
+            "session_id": self.session_id,
+            "started_utc": self.started_utc,
+            "finished_utc": self.finished_utc,
+            "capture_complete": self.capture_complete,
+            "integrity": self.integrity,
+            "integrity_reasons": list(self.integrity_reasons),
+            "channels": list(self.channels),
+            "coincidence_runs": [asdict(run) for run in self.runs],
+        }
+
+
+def _optional_text(value: object) -> str | None:
+    return None if value is None else str(value)
 
 
 def _sha256(path: Path) -> str:
@@ -318,6 +386,59 @@ class SessionReplay:
         if started is not None:
             intervals.append((started, None))
         return intervals
+
+    def coincidence_runs(self) -> list[RecordedCoincidenceRun]:
+        """Return the recorded coincidence runs, one per ``coincidence_intervals`` entry."""
+        runs: list[RecordedCoincidenceRun] = []
+        current: RecordedCoincidenceRun | None = None
+        for record in self.timeline():
+            timestamp = record.get("host_monotonic_ns")
+            if not isinstance(timestamp, int) or isinstance(timestamp, bool):
+                continue
+            kind = record.get("kind")
+            payload = record.get("payload")
+            payload = payload if isinstance(payload, Mapping) else {}
+            if kind == "coincidence_started":
+                if current is not None:
+                    runs.append(current)
+                current = RecordedCoincidenceRun(
+                    _optional_text(payload.get("session_id")), "incomplete", None, "full",
+                )
+            elif kind == "coincidence_observation":
+                if current is None and payload.get("state") == "already_active":
+                    current = RecordedCoincidenceRun(None, "incomplete", None, "partial")
+            elif kind == "coincidence_finished" and current is not None:
+                runs.append(
+                    replace(
+                        current,
+                        session_id=(
+                            _optional_text(payload.get("session_id")) or current.session_id
+                        ),
+                        status=str(payload.get("status") or "unknown"),
+                        error=_optional_text(payload.get("error")),
+                    )
+                )
+                current = None
+        if current is not None:
+            runs.append(current)
+        return runs
+
+    def coincidence_source(self, channels: tuple[int, int]) -> CoincidenceReplaySource:
+        """Describe this bundle for coincidence results replayed from *channels*."""
+        reasons = self.manifest.get("integrity_reasons")
+        return CoincidenceReplaySource(
+            path=self.directory,
+            session_id=_optional_text(self.manifest.get("session_id")),
+            started_utc=_optional_text(self.manifest.get("started_utc")),
+            finished_utc=_optional_text(self.manifest.get("finished_utc")),
+            capture_complete=self.capture_complete,
+            integrity=self.integrity,
+            integrity_reasons=(
+                tuple(str(reason) for reason in reasons) if isinstance(reasons, list) else ()
+            ),
+            channels=channels,
+            runs=tuple(self.coincidence_runs()),
+        )
 
     def has_explicit_mca_batch_timing(self) -> bool:
         """Whether the bundle records producer-time boundaries for MCA batches."""

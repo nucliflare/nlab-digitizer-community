@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import h5py
 import numpy as np
 import pytest
+import uproot
+import yaml
 from PySide6.QtCore import QLocale, QObject, Signal
 from PySide6.QtWidgets import QApplication, QCheckBox, QGroupBox, QSpinBox, QWidget
 
@@ -22,6 +26,8 @@ from nlab.hardware.digitizer.iio_listmode import (
     VDPP_ZC_CALC_SCHEMA,
 )
 from nlab.hardware.digitizer.mca_capture import McaDmaOutputMode
+from nlab.session.recorder import SessionRecorder
+from nlab.session.replay import SessionReplay
 from nlab.ui.ui_mca_view import Ui_MCAView
 from nlab.ui.ui_scope_view import Ui_ScopeView
 from nlab.utils import recording_paths
@@ -558,15 +564,296 @@ def test_recorded_run_paths_pair_channels_without_overwriting(
         "QSettings",
         lambda: SimpleNamespace(value=lambda _key, _default=None: str(tmp_path)),
     )
-    controller._session_id = "unit_test"
-    first, second = controller._prepare_paths(mode)
+    (first, second), manifest = controller._prepare_paths("unit_test", mode)
     assert first is not None and second is not None
     assert first.name == f"coincidence_unit_test_ch0{mode.extension}"
     assert second.name == f"coincidence_unit_test_ch1{mode.extension}"
-    assert controller._session_manifest == tmp_path / "coincidence_unit_test_session.yaml"
-    controller._session_manifest.touch()
+    assert manifest == tmp_path / "coincidence_unit_test_session.yaml"
+    # Choosing names claims nothing until the run actually starts.
+    assert controller._session_manifest is None
+    manifest.touch()
     with pytest.raises(FileExistsError):
-        controller._prepare_paths(mode)
+        controller._prepare_paths("unit_test", mode)
+
+
+def _recording_controller(
+    monkeypatch: pytest.MonkeyPatch, folder: Path,
+) -> tuple[CoincidenceController, _Sync, tuple[_McaView, _McaView]]:
+    """A controller that records binary runs and a session YAML into *folder*."""
+    controller, sync, views = _make_controller(monkeypatch)
+    monkeypatch.setattr(
+        MCAController, "_output_mode", staticmethod(lambda: McaDmaOutputMode.BINARY)
+    )
+    monkeypatch.setattr(
+        recording_paths,
+        "QSettings",
+        lambda: SimpleNamespace(value=lambda _key, _default=None: str(folder)),
+    )
+    return controller, sync, views
+
+
+def _pair(ch0_energy: int, ch1_energy: int) -> tuple[np.ndarray, np.ndarray]:
+    """One CH0/CH1 pair 8 ns apart, inside the default timing gate."""
+    ch0 = np.zeros(1, dtype=IIO_LM_EVENT_DTYPE)
+    ch1 = np.zeros(1, dtype=IIO_LM_EVENT_DTYPE)
+    ch0["timestamp"] = 10
+    ch1["timestamp"] = 11
+    ch0["trapezoid_energy"] = ch0_energy
+    ch1["trapezoid_energy"] = ch1_energy
+    return ch0, ch1
+
+
+# Matrix cells [ch1, ch0] of the measured and the replayed pair below.
+_MEASURED_CELL = (6, 3)  # MCA channels 200/100, inside the fake views' ROI
+_REPLAYED_CELL = (62, 31)  # MCA channels 2000/1000
+
+
+def _run_measurement(
+    controller: CoincidenceController, *, error: str | None = None,
+) -> Path:
+    """Record one pair through a complete (or failed) run; return its YAML."""
+    controller.start()
+    assert controller._state == "running"
+    assert controller._buffers is not None
+    for buffer, events in zip(controller._buffers, _pair(400, 800), strict=True):
+        buffer.append(events)
+    if error is None:
+        controller._begin_stop(None)
+    else:
+        controller._on_channel_error(1, error)
+    controller.finish_shutdown_sync()
+    assert controller._state == "idle"
+    assert controller._session_manifest is not None
+    return controller._session_manifest
+
+
+def _export(
+    monkeypatch: pytest.MonkeyPatch, controller: CoincidenceController, path: Path,
+) -> tuple[dict[str, object], np.ndarray, str]:
+    """Export through the dialog; return metadata, prompt counts and the suggested name."""
+    suggested: list[str] = []
+    root = path.suffix == ".root"
+
+    def save_dialog(_parent: object, _title: str, name: str, _filters: str) -> tuple[str, str]:
+        suggested.append(name)
+        return str(path), "ROOT matrix (*.root)" if root else "HDF5 matrix (*.h5)"
+
+    monkeypatch.setattr(
+        coincidence_module, "QFileDialog", SimpleNamespace(getSaveFileName=save_dialog)
+    )
+    controller._export_matrix()
+    assert path.exists(), controller.status.text()
+    if root:
+        with uproot.open(path) as exported:
+            metadata = json.loads(str(exported["metadata"]))
+            prompt = np.asarray(exported["prompt"].values()).T  # ROOT is [x=ch0, y=ch1]
+    else:
+        with h5py.File(path, "r") as exported:
+            metadata = json.loads(exported.attrs["metadata_json"])
+            prompt = np.asarray(exported["prompt_counts"])
+    return metadata, prompt, suggested[0]
+
+
+def _yaml(path: Path) -> dict[str, object]:
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(loaded, dict)
+    return loaded
+
+
+@pytest.mark.parametrize("suffix", [".h5", ".root"])
+def test_replay_export_never_takes_the_previous_measurement_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, suffix: str,
+) -> None:
+    controller, _, _ = _recording_controller(monkeypatch, tmp_path)
+    measured_yaml = _run_measurement(controller)
+    measured_id = str(controller._session_id)
+    measured_files = [str(path.name) for path in controller._files if path is not None]
+    measured_record = measured_yaml.read_bytes()
+
+    controller.begin_session_replay(CoincidenceSettings())
+    ch0, ch1 = _pair(4000, 8000)
+    controller.display_session_replay_events(0, ch0)
+    controller.display_session_replay_events(1, ch1)
+    controller.finish_session_replay()
+    metadata, prompt, suggested = _export(
+        monkeypatch, controller, tmp_path / f"replay{suffix}"
+    )
+
+    # The counts come from the replay ...
+    assert prompt[_REPLAYED_CELL] == 1
+    assert int(prompt.sum()) == 1
+    # ... and nothing names, describes or edits the earlier measurement.
+    encoded = json.dumps(metadata)
+    assert measured_id not in encoded
+    assert not any(name in encoded for name in measured_files)
+    assert measured_id not in suggested
+    assert measured_yaml.read_bytes() == measured_record
+    assert controller._matrix_exports == []
+
+
+def _recorded_bundle(path: Path, *, finished: dict[str, object]) -> SessionReplay:
+    """A real session bundle that recorded one coincidence run named ``B-run``."""
+    recorder = SessionRecorder(path, {"format_version": 4}, application_version="test")
+    recorder.record_timeline("coincidence_started", "coincidence", {"session_id": "B-run"})
+    recorder.record_timeline(
+        "coincidence_finished", "coincidence", {"session_id": "B-run", **finished}
+    )
+    recorder.stop()
+    return SessionReplay(path)
+
+
+def _replay_pair(controller: CoincidenceController, *, finish: bool = True) -> None:
+    ch0, ch1 = _pair(4000, 8000)
+    controller.display_session_replay_events(0, ch0)
+    controller.display_session_replay_events(1, ch1)
+    if finish:
+        controller.finish_session_replay()
+
+
+def test_replay_export_names_the_replayed_session_and_its_recorded_outcome(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    folder = tmp_path / "measurements"
+    controller, _, _ = _recording_controller(monkeypatch, folder)
+    measured_yaml = _run_measurement(controller)
+    measured_record = measured_yaml.read_bytes()
+    replay = _recorded_bundle(
+        tmp_path / "session_B.nlab-session",
+        finished={"status": "failed", "error": "CH1 continuity gap"},
+    )
+
+    controller.begin_session_replay(
+        CoincidenceSettings(), source=replay.coincidence_source((0, 1))
+    )
+    _replay_pair(controller, finish=False)
+    partial, _, suggested = _export(monkeypatch, controller, tmp_path / "partial.h5")
+    controller.finish_session_replay()
+    metadata, prompt, _ = _export(monkeypatch, controller, tmp_path / "replay.h5")
+
+    assert suggested == str(folder / "coincidence_replay_session_B_matrix.h5")
+    assert partial["status"] == "replay_provisional"
+    assert prompt[_REPLAYED_CELL] == 1
+    assert metadata["kind"] == "two_channel_coincidence_session_replay"
+    assert metadata["session_id"] == replay.manifest["session_id"]
+    # A replay of a failed run is exported as failed, with the recorded reason.
+    assert metadata["status"] == "failed"
+    assert metadata["error"] == "CH1 continuity gap"
+    session_replay = metadata["session_replay"]
+    assert isinstance(session_replay, dict)
+    assert session_replay["path"] == str(tmp_path / "session_B.nlab-session")
+    assert session_replay["channels"] == [0, 1]
+    assert session_replay["coincidence_runs"] == [
+        {
+            "session_id": "B-run",
+            "status": "failed",
+            "error": "CH1 continuity gap",
+            "coverage": "full",
+        }
+    ]
+    assert measured_yaml.read_bytes() == measured_record
+
+
+def test_exports_after_unloading_a_replay_follow_the_held_matrix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    controller, _, _ = _recording_controller(monkeypatch, tmp_path)
+    measured_yaml = _run_measurement(controller)
+    measured_id = controller._session_id
+    measured_record = measured_yaml.read_bytes()
+    replay = _recorded_bundle(
+        tmp_path / "session_B.nlab-session", finished={"status": "complete", "error": None}
+    )
+    controller.begin_session_replay(
+        CoincidenceSettings(), source=replay.coincidence_source((0, 1))
+    )
+    _replay_pair(controller)
+    controller.end_session_replay()
+
+    # Until the live renderer repaints, the replayed matrix is still the one shown.
+    held, prompt, _ = _export(monkeypatch, controller, tmp_path / "held.h5")
+    assert prompt[_REPLAYED_CELL] == 1
+    assert held["session_id"] == replay.manifest["session_id"]
+    assert held["status"] == "complete"
+    assert measured_yaml.read_bytes() == measured_record
+
+    controller._render()
+    path = tmp_path / "measured.h5"
+    metadata, prompt, _ = _export(monkeypatch, controller, path)
+    assert prompt[_MEASURED_CELL] == 1
+    assert metadata["session_id"] == measured_id
+    record = _yaml(measured_yaml)
+    assert record["status"] == "complete"
+    assert record["matrix_exports"] == [str(path)]
+
+
+@pytest.mark.parametrize("suffix", [".h5", ".root"])
+def test_failed_measurement_export_keeps_the_recorded_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, suffix: str,
+) -> None:
+    controller, _, _ = _recording_controller(monkeypatch, tmp_path)
+    measured_yaml = _run_measurement(controller, error="continuity failed")
+    assert _yaml(measured_yaml)["status"] == "failed"
+    assert "continuity failed" in controller.status.text()
+
+    path = tmp_path / f"failed{suffix}"
+    metadata, prompt, _ = _export(monkeypatch, controller, path)
+
+    assert prompt[_MEASURED_CELL] == 1
+    assert metadata["status"] == "failed"
+    assert "continuity failed" in str(metadata["error"])
+    record = _yaml(measured_yaml)
+    assert record["status"] == "failed"
+    assert "continuity failed" in str(record["error"])
+    assert record["matrix_exports"] == [str(path)]
+
+
+def test_export_while_draining_stays_provisional(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    controller, _, _ = _recording_controller(monkeypatch, tmp_path)
+    controller.start()
+    controller._begin_stop(None)
+    assert controller._state == "stopping"
+    measured_yaml = controller._session_manifest
+    assert measured_yaml is not None
+
+    path = tmp_path / "draining.h5"
+    metadata, _, _ = _export(monkeypatch, controller, path)
+
+    assert metadata["status"] == "live_provisional"
+    assert _yaml(measured_yaml)["status"] == "stopping"
+    controller.finish_shutdown_sync()
+    record = _yaml(measured_yaml)
+    assert record["status"] == "complete"
+    assert record["matrix_exports"] == [str(path)]
+
+
+def test_blocked_start_keeps_the_previous_measurement_export_record(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    controller, sync, _ = _recording_controller(monkeypatch, tmp_path)
+    measured_yaml = _run_measurement(controller)
+    measured_id = controller._session_id
+    first = tmp_path / "first.h5"
+    _export(monkeypatch, controller, first)
+    epochs = _yaml(measured_yaml)["analysis_epochs"]
+
+    # The last fallible step before arming fails after new names were chosen.
+    monkeypatch.setattr(sync, "get_trig_src", Mock(side_effect=OSError("sync unavailable")))
+    controller.start()
+    assert controller._state == "idle"
+    assert "Start blocked" in controller.status.text()
+
+    second = tmp_path / "second.h5"
+    metadata, prompt, _ = _export(monkeypatch, controller, second)
+
+    assert prompt[_MEASURED_CELL] == 1
+    assert metadata["session_id"] == measured_id
+    record = _yaml(measured_yaml)
+    assert record["session_id"] == measured_id
+    assert record["matrix_exports"] == [str(first), str(second)]
+    assert record["analysis_epochs"] == epochs
+    assert list(tmp_path.glob("*_session.yaml")) == [measured_yaml]
 
 
 def test_live_render_shows_the_analysis_thread_fit_without_fitting(

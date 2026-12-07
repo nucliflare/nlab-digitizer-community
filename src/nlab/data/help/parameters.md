@@ -1220,6 +1220,11 @@ that avoids genuine correlated structure and check the random-background
 assumption. Linear/log scale changes display only. Export preserves matrix
 data and associated analysis information.
 
+An export names the measurement or replayed session that produced the shown
+matrix and keeps its recorded status: a failed run stays failed, and a result
+exported before both streams drain is marked provisional. A replay export
+names the session bundle and never edits a measurement's session file.
+
 **References** — Chance coincidences of uncorrelated events (rate 2τr₁r₂ for resolving time τ, window 2τ) and their measurement in a delayed window.
 
 - Knoll, G. F. (2010). *Radiation Detection and Measurement*, 4th ed. Wiley. ISBN 978-0-470-13148-0

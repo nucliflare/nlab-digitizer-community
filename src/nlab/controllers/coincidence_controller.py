@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 import numpy as np
@@ -66,6 +66,9 @@ from nlab.views.plot_viewbox import ModifierZoomViewBox, show_frame_axes
 from nlab.views.responsive_layout import scroll_column
 from nlab.workers.coincidence_worker import CoincidenceAnalysisThread
 
+if TYPE_CHECKING:
+    from nlab.session.replay import CoincidenceReplaySource
+
 log = logging.getLogger(__name__)
 
 
@@ -76,13 +79,27 @@ class CoincidenceState(StrEnum):
     ARMING = "arming"  # both readers arming; shared START still LOW
     RUNNING = "running"  # shared START asserted
     STOPPING = "stopping"  # START lowered; both streams draining
-_CHANNELS = (0, 1)
 
 
 def _ns_to_q(value: float, rounding: str) -> int:
     """Convert a displayed decimal-ns value to the contract's exact time grid."""
     scaled = Decimal(str(value)) * TIME_Q_PER_NS
     return int(scaled.to_integral_value(rounding=rounding))
+
+
+@dataclass(frozen=True)
+class _ReplayExport:
+    """The session replay that produced a held snapshot, as its export records it."""
+
+    source: CoincidenceReplaySource | None
+    settings: CoincidenceSettings
+    timing_fit: CoincidencePeakFit | None
+    complete: bool
+
+    @property
+    def file_stem(self) -> str:
+        name = self.source.path.stem if self.source is not None else ""
+        return f"coincidence_replay_{name}_matrix" if name else "coincidence_replay_matrix"
 
 
 class CoincidenceController(QWidget):
@@ -126,6 +143,14 @@ class CoincidenceController(QWidget):
         self._prior_source: int | None = None
         self._prior_dma_check: tuple[bool, bool] | None = None
         self._current_settings = CoincidenceSettings()
+        # Settings the measurement's analysis used; the controls may change later.
+        self._run_settings = CoincidenceSettings()
+        # Manifest recorded when the last measurement finished; exports add to it.
+        self._finished_manifest: dict[str, object] | None = None
+        # Replay that produced _last_rendered_snapshot; None for the measurement.
+        self._held_replay: _ReplayExport | None = None
+        self._session_replay_source: CoincidenceReplaySource | None = None
+        self._session_replay_complete = False
         self._session_replay_previous_settings: dict[str, object] | None = None
         self._session_replay_timer_was_active = False
         self._session_replay_analyzer: CoincidenceAnalyzer | None = None
@@ -587,14 +612,23 @@ class CoincidenceController(QWidget):
         self.btnExportMatrix.setEnabled(True)
 
     def _export_matrix(self) -> None:
-        snapshot = self._last_rendered_snapshot
+        snapshot, replay = self._last_rendered_snapshot, self._held_replay
         if snapshot is None and self._analysis is not None:
-            snapshot = self._analysis.result()[0]
+            snapshot, replay = self._analysis.result()[0], None
         if snapshot is None:
             self.status.setText("No coincidence matrix is available to export.")
             return
+        # Describe the snapshot's own source now: the run may finish, or the
+        # replay end, while the save dialog is open.
+        if replay is not None:
+            stem = replay.file_stem
+            random_scale = replay.settings.random_scale
+            metadata = self._replay_export_metadata(replay)
+        else:
+            stem = f"coincidence_{self._session_id or 'matrix'}_matrix"
+            random_scale = self._run_settings.random_scale
+            metadata = self._measurement_export_metadata()
         folder = measurement_folder()
-        stem = f"coincidence_{self._session_id or 'matrix'}_matrix"
         filename, selected_filter = QFileDialog.getSaveFileName(
             self,
             "Export coincidence matrix",
@@ -611,15 +645,9 @@ class CoincidenceController(QWidget):
                 path,
                 prompt=snapshot.prompt_matrix,
                 random=snapshot.random_matrix,
-                random_scale=self._current_settings.random_scale,
+                random_scale=random_scale,
                 metadata={
-                    **self._manifest(
-                        status=(
-                            "live_provisional"
-                            if self._is_live
-                            else "complete"
-                        )
-                    ),
+                    **metadata,
                     "matrix_display": {
                         "mode": self.matrix_mode.currentData(),
                         "scale": self.matrix_scale.currentData(),
@@ -632,15 +660,48 @@ class CoincidenceController(QWidget):
             log.exception("Could not export coincidence matrix")
             self.status.setText(f"Matrix export failed: {exc}")
             return
+        if replay is not None:
+            # A replay is read-only and belongs to no measurement manifest.
+            self.status.setText(f"Coincidence replay matrix exported to {path}")
+            return
         self._matrix_exports.append(str(path))
         if self._session_manifest is not None:
-            write_configuration(
-                self._session_manifest,
-                self._manifest(
-                    status="complete" if self._state is CoincidenceState.IDLE else self._state.value
-                ),
-            )
+            write_configuration(self._session_manifest, self._session_record())
         self.status.setText(f"Coincidence matrix exported to {path}")
+
+    def _session_record(self) -> dict[str, object]:
+        """The session YAML of the current or last measurement, with its exports."""
+        if self._finished_manifest is None:
+            return self._manifest(status=self._state.value)
+        # A finished run's record is final; an export only adds its own path.
+        return {**self._finished_manifest, "matrix_exports": list(self._matrix_exports)}
+
+    def _measurement_export_metadata(self) -> dict[str, object]:
+        if self._finished_manifest is None:
+            # Results stay provisional until both streams have stopped and drained.
+            return self._manifest(status="live_provisional")
+        return {
+            **self._session_record(),
+            # Like matrix_display: the calibration labelling the exported axes.
+            "energy_calibration": self._matrix_calibration_metadata(),
+        }
+
+    def _replay_export_metadata(self, replay: _ReplayExport) -> dict[str, object]:
+        source = replay.source
+        if not replay.complete:
+            status = "replay_provisional"
+        else:
+            status = source.status if source is not None else "unknown"
+        return {
+            "kind": "two_channel_coincidence_session_replay",
+            "session_id": source.session_id if source is not None else None,
+            "status": status,
+            "error": source.error if source is not None else None,
+            "session_replay": source.metadata() if source is not None else None,
+            "analysis": self._describe(replay.settings),
+            "timing_fit": asdict(replay.timing_fit) if replay.timing_fit is not None else None,
+            "energy_calibration": self._matrix_calibration_metadata(),
+        }
 
     def _connect_signals(self) -> None:
         self.btnStart.clicked.connect(self.start)
@@ -797,9 +858,12 @@ class CoincidenceController(QWidget):
             "until both streams stop and drain."
         )
         self.timing_box.setToolTip(self.timing_hint.text())
-        if self._analysis is not None:
+        if self._analysis is not None and self._session_replay_analyzer is None:
+            # During a replay the held matrix stays the replayed one.
             self._last_rendered_snapshot = self._analysis.result()[0]
+            self._held_replay = None
         if self._analysis is not None and self._is_live:
+            self._run_settings = settings
             self._analysis_epochs.append(
                 {"changed_utc": datetime.now(UTC).isoformat(), "settings": self._describe(settings)}
             )
@@ -828,20 +892,24 @@ class CoincidenceController(QWidget):
             else "Online only • no files"
         )
 
-    def _prepare_paths(self, mode: McaDmaOutputMode) -> tuple[Path | None, Path | None]:
+    @staticmethod
+    def _prepare_paths(
+        session_id: str, mode: McaDmaOutputMode,
+    ) -> tuple[tuple[Path | None, Path | None], Path | None]:
+        """Choose a new run's channel files and manifest; claims nothing yet."""
         if mode is McaDmaOutputMode.ONLINE:
-            self._session_manifest = None
-            return None, None
+            return (None, None), None
         folder = measurement_folder()
         folder.mkdir(parents=True, exist_ok=True)
-        assert self._session_id is not None
-        stem = f"coincidence_{self._session_id}"
-        paths = tuple(folder / f"{stem}_ch{ch}{mode.extension}" for ch in _CHANNELS)
+        stem = f"coincidence_{session_id}"
+        paths = (
+            folder / f"{stem}_ch0{mode.extension}",
+            folder / f"{stem}_ch1{mode.extension}",
+        )
         manifest = folder / f"{stem}_session.yaml"
         if manifest.exists() or any(path.exists() for path in paths):
             raise FileExistsError("Coincidence output name already exists; retry Start")
-        self._session_manifest = manifest
-        return paths  # type: ignore[return-value]
+        return paths, manifest
 
     def _manifest(self, *, status: str) -> dict[str, object]:
         return {
@@ -853,7 +921,7 @@ class CoincidenceController(QWidget):
                 f"ch{ch}": str(path.name) if path is not None else None
                 for ch, path in enumerate(self._files)
             },
-            "analysis": self._describe(self._current_settings),
+            "analysis": self._describe(self._run_settings),
             "timing_fit": asdict(self._timing_fit) if self._timing_fit is not None else None,
             "analysis_epochs": self._analysis_epochs,
             "firmware_identity": self._firmware_identity_snapshot,
@@ -953,24 +1021,38 @@ class CoincidenceController(QWidget):
             ):
                 raise RuntimeError("CFD fine timing requires hardware CFD enabled on both MCAs")
             self._current_settings = settings
-            self._firmware_identity_snapshot = self._firmware_identity()
-            self._analysis_epochs = [
-                {"changed_utc": datetime.now(UTC).isoformat(), "settings": self._describe(settings)}
-            ]
-            self._matrix_exports = []
             if any(mca.coincidence_busy for mca in self._mca_views):
                 raise RuntimeError(
                     "Stop both existing MCA measurements before starting coincidence"
                 )
             if any(not isinstance(device.mca_dma, IIOMcaDmaStreamer) for device in self._devices):
                 raise RuntimeError("Both channels need IIO list-mode DMA")
-            self._session_id = (
-                datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f") + "_" + uuid4().hex[:6]
-            )
+            firmware_identity = self._firmware_identity()
+            analysis_epochs: list[dict[str, object]] = [
+                {"changed_utc": datetime.now(UTC).isoformat(), "settings": self._describe(settings)}
+            ]
+            session_id = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f") + "_" + uuid4().hex[:6]
             mode = MCAController._output_mode()
+            files, session_manifest = self._prepare_paths(session_id, mode)
+            self._ready.clear()
+            self._finished.clear()
+            self._prior_ext = tuple(device.mca.get_ext_trig_enable() for device in self._devices)  # type: ignore[assignment]
+            self._prior_dma_check = tuple(
+                view.ui.cbDmaEnable.isChecked() for view in self._mca_views
+            )  # type: ignore[assignment]
+            self._prior_source = self._sync.get_trig_src()
+            # Only now may the new run replace the last measurement's identity:
+            # a blocked start leaves that measurement's matrix exportable as its own.
+            self._session_id = session_id
             self._run_mode = mode
-            self._files = self._prepare_paths(mode)
+            self._files = files
+            self._session_manifest = session_manifest
+            self._firmware_identity_snapshot = firmware_identity
+            self._analysis_epochs = analysis_epochs
+            self._matrix_exports = []
+            self._run_settings = settings
             self._run_error = None
+            self._finished_manifest = None
             self._timing_fit = None
             self._clear_matrix("Collecting a new coincidence energy matrix.")
             self.delay_fit_curve.setData([], [])
@@ -979,13 +1061,6 @@ class CoincidenceController(QWidget):
                 if settings.fine_timing
                 else "Gaussian core fit requires CFD fine timing."
             )
-            self._ready.clear()
-            self._finished.clear()
-            self._prior_ext = tuple(device.mca.get_ext_trig_enable() for device in self._devices)  # type: ignore[assignment]
-            self._prior_dma_check = tuple(
-                view.ui.cbDmaEnable.isChecked() for view in self._mca_views
-            )  # type: ignore[assignment]
-            self._prior_source = self._sync.get_trig_src()
             self._state = CoincidenceState.ARMING
             self.session_state.emit(
                 "started",
@@ -1019,6 +1094,7 @@ class CoincidenceController(QWidget):
             self._buffers = buffers
             self._analysis = CoincidenceAnalysisThread(*buffers, settings)
             self._last_rendered_snapshot = None
+            self._held_replay = None
             self._analysis.start()
             metadata = self._manifest(status="arming")
             if self._session_manifest is not None:
@@ -1164,15 +1240,17 @@ class CoincidenceController(QWidget):
             self._run_error = f"{self._run_error or 'Cleanup'}; {exc}"
             log.exception("Coincidence cleanup could not restore shared trigger")
         self._global_view.set_coincidence_locked(False)
+        manifest = self._manifest(status="failed" if self._run_error else "complete")
         if self._session_manifest is not None:
             try:
-                write_configuration(
-                    self._session_manifest,
-                    self._manifest(status="failed" if self._run_error else "complete"),
-                )
+                write_configuration(self._session_manifest, manifest)
             except OSError as exc:
                 self._run_error = f"{self._run_error or 'Manifest'}; {exc}"
                 log.exception("Could not finish coincidence session manifest")
+                manifest = self._manifest(status="failed")
+        # The run's final record: later exports add their paths to it but never
+        # rebuild it from controls or views that have changed since.
+        self._finished_manifest = manifest
         self._state = CoincidenceState.IDLE
         self._buffers = None
         self.btnStart.setChecked(False)
@@ -1247,6 +1325,7 @@ class CoincidenceController(QWidget):
             f"Energy beyond plot: {snapshot.energy_overflow:,}"
         )
         self._last_rendered_snapshot = snapshot
+        self._held_replay = None
 
     def _render_session_snapshot(
         self,
@@ -1280,7 +1359,12 @@ class CoincidenceController(QWidget):
                 self.delay_curve.setData([], [])
         self.energy_curve0.setData(np.arange(16_385), snapshot.energy_ch0)
         self.energy_curve1.setData(np.arange(16_385), snapshot.energy_ch1)
-        self._last_rendered_snapshot = snapshot
+        analyzer = self._session_replay_analyzer
+        self._hold_replay_snapshot(
+            snapshot,
+            analyzer.settings if analyzer is not None else settings,
+            self._timing_fit,
+        )
         self._render_matrix(snapshot)
         self.counts_label.setText(
             f"Session replay | pairs: {snapshot.pairs:,} | "
@@ -1290,12 +1374,33 @@ class CoincidenceController(QWidget):
             f"ROI rejects: {snapshot.outside_roi:,}"
         )
 
+    def _hold_replay_snapshot(
+        self,
+        snapshot: CoincidenceSnapshot,
+        settings: CoincidenceSettings,
+        timing_fit: CoincidencePeakFit | None,
+    ) -> None:
+        """Hold a replayed snapshot with the replay that an export must name."""
+        self._last_rendered_snapshot = snapshot
+        self._held_replay = _ReplayExport(
+            source=self._session_replay_source,
+            settings=settings,
+            timing_fit=timing_fit,
+            complete=self._session_replay_complete,
+        )
+
     def begin_session_replay(
         self,
         settings: CoincidenceSettings,
         display_settings: object = None,
+        *,
+        source: CoincidenceReplaySource | None = None,
     ) -> None:
-        """Prepare progressive coincidence analysis from recorded batches."""
+        """Prepare progressive coincidence analysis from recorded batches.
+
+        *source* identifies the replayed session; matrix exports record it and
+        never the measurement last run in this window.
+        """
         if self.active:
             raise RuntimeError("stop coincidence acquisition before replay")
         self._session_replay_previous_settings = self.configuration_settings()
@@ -1305,6 +1410,8 @@ class CoincidenceController(QWidget):
             self.apply_configuration_settings(display_settings)
 
         self._session_replay_analyzer = CoincidenceAnalyzer(settings)
+        self._session_replay_source = source
+        self._session_replay_complete = False
         self._current_settings = settings
         self._render_session_snapshot(self._session_replay_analyzer.snapshot(), settings)
         self.status.setText("Session coincidence replay is waiting for recorded events.")
@@ -1323,6 +1430,7 @@ class CoincidenceController(QWidget):
         if analyzer is None:
             return
         analyzer.finish()
+        self._session_replay_complete = True
         self._render_session_snapshot(analyzer.snapshot(), self._current_settings)
         self.status.setText("Session coincidence replay complete; recorded result is held.")
 
@@ -1333,7 +1441,8 @@ class CoincidenceController(QWidget):
         """Hold the worker's latest state; hidden plots need no painting or fit."""
         if self._session_replay_analyzer is None:
             return
-        self._last_rendered_snapshot = snapshot
+        self._session_replay_complete = complete
+        self._hold_replay_snapshot(snapshot, self._session_replay_analyzer.settings, timing_fit)
         self._session_replay_pending = (snapshot, timing_fit)
         if self.isVisible():
             self._paint_pending_replay_snapshot()
@@ -1361,6 +1470,8 @@ class CoincidenceController(QWidget):
             return
         restart_timer = self._session_replay_timer_was_active
         self._session_replay_analyzer = None
+        self._session_replay_source = None
+        self._session_replay_complete = False
         self._session_replay_pending = None
         self._session_replay_previous_settings = None
         self._session_replay_timer_was_active = False

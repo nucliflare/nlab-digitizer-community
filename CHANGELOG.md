@@ -61,6 +61,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     readback is missing.
   - `detector_temperature_analog_c`, which was the MCP3564 die temperature,
     is now `mcp3564_temperature_c`.
+- **Coincidence replay export names the replayed session** — exporting a
+  matrix from a session replay wrote the replay's counts under the ID and file
+  names of the last live measurement, and appended the export to that
+  measurement's `_session.yaml`.
+  - The export now records the replayed bundle, its session ID and each
+    recorded coincidence run's own status and error. It is
+    `replay_provisional` while the replay is still running.
+  - It is saved as `coincidence_replay_<bundle>_matrix` and never edits a
+    measurement's YAML.
+- **Coincidence export keeps the measurement's real status** — an export after
+  a failed run marked the matrix and the session YAML `complete`, although the
+  error message stayed.
+  - A failed run now stays `failed`, with its error, in both.
+  - An export taken before both streams have drained is `live_provisional`.
+  - A finished run's record is kept as recorded: later exports only add
+    their paths, rather than rebuilding it from controls changed since.
+  - A blocked Start no longer relabels the previous measurement's matrix or
+    its session file.
 
 ## [0.9.9] — 2026-11-27
 
