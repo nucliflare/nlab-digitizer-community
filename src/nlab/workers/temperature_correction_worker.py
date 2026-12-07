@@ -8,12 +8,31 @@ from dataclasses import dataclass
 from PySide6.QtCore import QTimer, Signal, Slot
 
 from nlab.hardware.digitizer.hv import HVSupply
-from nlab.hardware.digitizer.mca import MultiChannelAnalyzer
+from nlab.hardware.digitizer.mca import MCA_PARAMETER_SPECS, MCAParam, MultiChannelAnalyzer
 from nlab.workers.base_worker import BaseWorker, is_fatal_transport_error
 
 log = logging.getLogger(__name__)
 
 T_MAX = 67.0
+
+# Default base coefficient up to nlab 0.9.9. Applied with relative gain
+# 1 - 2k(code - T_MAX), it gave +535 ppm per ADS5407 code against a measured
+# drift of -293..-354 ppm per code, over-compensating by about 70 % (nlab
+# issue #6). Saved settings that still hold it never chose it deliberately.
+LEGACY_DEFAULT_COEFFICIENT = -0.00026735
+# Half the 1e-9 step of the nine-decimal coefficient editor.
+_LEGACY_MATCH_TOLERANCE = 5e-10
+
+
+def migrate_legacy_coefficient(coefficient: float) -> float:
+    """Return the current default in place of the superseded default.
+
+    Any other saved base coefficient, including one close to the old default,
+    was chosen by the user and is returned unchanged.
+    """
+    if abs(coefficient - LEGACY_DEFAULT_COEFFICIENT) <= _LEGACY_MATCH_TOLERANCE:
+        return float(MCA_PARAMETER_SPECS[MCAParam.TEMP_COEFF].default)
+    return coefficient
 
 
 @dataclass(frozen=True)

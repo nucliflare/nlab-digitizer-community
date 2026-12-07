@@ -112,9 +112,10 @@ def test_base_calibration_precision_is_preserved_until_applied(qtbot: QtBot) -> 
     ui = Ui_GlobalView()
     ui.setupUi(view)
     qtbot.addWidget(view)
-    base = -0.00026735
-    ui.spinTempCoeff.setValue(base)
-    assert ui.spinTempCoeff.value() == base
+    # The form's default is the base calibration; it is finer than Q1.15.
+    base = ui.spinTempCoeff.value()
+    assert base == MCA_PARAMETER_SPECS[MCAParam.TEMP_COEFF].default == -0.00016
+    assert ui.cbTemperatureCorrectionEnabled.isChecked()
     backend = _backend()
     mca = MultiChannelAnalyzer(backend)
     hv = Mock()
@@ -122,7 +123,8 @@ def test_base_calibration_precision_is_preserved_until_applied(qtbot: QtBot) -> 
     worker = TemperatureCorrectionWorker(hv, [mca], ui.spinTempCoeff.value(), 7)
     worker._tick()
     worker_attrs = backend._temperature_correction_filter.attrs
-    assert worker_attrs["temperature_coefficient_raw"].value == "-18"
+    # -0.00032 * 32768 = -10.486 -> -10; only the applied value is quantized.
+    assert worker_attrs["temperature_coefficient_raw"].value == "-10"
     assert backend._temperature_correction_filter.attrs["temperature_offset_raw"].value == "14"
 
 

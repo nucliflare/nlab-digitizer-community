@@ -44,3 +44,24 @@ def test_peak_estimator_marks_empty_interval_invalid() -> None:
 def test_peak_estimator_rejects_invalid_roi(roi: tuple[int, int]) -> None:
     with pytest.raises(ValueError, match="ROI"):
         estimate_peak_maximum(np.zeros(10, dtype=np.uint64), *roi)
+
+
+def test_gain_drift_example_runs_correction_with_gui_defaults() -> None:
+    from examples import mca_gain_drift_diagnostic as drift_example
+
+    # A configuration without correction settings runs what the GUI would.
+    assert drift_example._saved_temperature_settings({}) == (True, -0.00016, 7, 1.0)
+    saved = {
+        "application": {
+            "global": {
+                "temperature_correction_enabled": False,
+                "temperature_coefficient": -0.00026735,
+                "temperature_offset": 0,
+                "temperature_interval_ms": 500,
+            }
+        }
+    }
+    # The superseded default is replaced; explicit choices are kept.
+    assert drift_example._saved_temperature_settings(saved) == (False, -0.00016, 0, 0.5)
+    saved["application"]["global"]["temperature_coefficient"] = -1.84e-4
+    assert drift_example._saved_temperature_settings(saved)[1] == -1.84e-4

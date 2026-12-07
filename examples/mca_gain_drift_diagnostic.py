@@ -47,6 +47,7 @@ from nlab.hardware.digitizer.backends.iio_ids_backend import (
     IIOIDSUnavailableError,
 )
 from nlab.hardware.digitizer.hv import HVSupply
+from nlab.hardware.digitizer.mca import MCA_PARAMETER_SPECS, MCAParam
 from nlab.utils.settings_io import (
     apply_mca_hardware,
     apply_psu_hardware,
@@ -54,7 +55,7 @@ from nlab.utils.settings_io import (
     collect_channel_hardware,
     read_configuration,
 )
-from nlab.workers.temperature_correction_worker import T_MAX
+from nlab.workers.temperature_correction_worker import T_MAX, migrate_legacy_coefficient
 
 
 @dataclass(frozen=True)
@@ -249,14 +250,25 @@ def _statistics(state: ChannelState, errors: list[str]) -> dict[str, object]:
 def _saved_temperature_settings(
     configuration: Mapping[str, Any],
 ) -> tuple[bool, float, int, float]:
+    """Correction settings as the GUI would run them from this configuration.
+
+    Missing values take the GUI defaults: the loop enabled, the default base
+    coefficient and offset, and a 1 s interval. The superseded default base
+    coefficient is replaced as the GUI replaces it.
+    """
     application = configuration.get("application")
     global_settings = application.get("global") if isinstance(application, Mapping) else None
     if not isinstance(global_settings, Mapping):
-        return False, 0.0, 0, 1.0
+        global_settings = {}
+    coefficient = float(global_settings.get(
+        "temperature_coefficient", MCA_PARAMETER_SPECS[MCAParam.TEMP_COEFF].default
+    ))
     return (
-        bool(global_settings.get("temperature_correction_enabled", False)),
-        float(global_settings.get("temperature_coefficient", 0.0)),
-        int(global_settings.get("temperature_offset", 0)),
+        bool(global_settings.get("temperature_correction_enabled", True)),
+        migrate_legacy_coefficient(coefficient),
+        int(global_settings.get(
+            "temperature_offset", MCA_PARAMETER_SPECS[MCAParam.TEMP_OFFSET].default
+        )),
         max(0.001, float(global_settings.get("temperature_interval_ms", 1000)) / 1000.0),
     )
 

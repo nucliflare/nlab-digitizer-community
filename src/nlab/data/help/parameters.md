@@ -1258,13 +1258,25 @@ the deferred A07 downstream-completion acknowledgement.
 
 Coefficient and offset configure the board-wide MCA temperature correction;
 Enabled and its update interval control its use. They are not the same as the
-PSU bias-compensation slope and reference temperature.
+PSU bias-compensation slope and reference temperature. The loop is enabled by
+default; the digitizer clears both terms at boot, so without it the energy
+scale is uncorrected.
 
-The base coefficient is multiplied by `temperature - 67` to obtain the
-applied coefficient. Only that applied value is encoded as signed Q1.15,
-with a 1/32768 LSB and limits -1.0 through 0.999969482421875. +1.0 is
-outside the hardware range. Invalid applied values are rejected before
+The base coefficient is multiplied by `temperature - 67`, where temperature is
+the raw ADS5407 code, to obtain the applied coefficient. Only that applied
+value is encoded as signed Q1.15, with a 1/32768 LSB and limits -0.5 through
+0.499969482421875: the input-filter gain `0.5 - c` must stay in (0, 1], and the
+driver rejects other values. Invalid applied values are rejected before
 writing either correction term; the base calibration retains its precision.
+
+The relative MCA gain is `1 - 2 × base × (code - 67)`, so a gain drift of
+g ppm per code is compensated by base = g/2 × 10⁻⁶. The default −0.00016 per
+code comes from measurements on both channels of a D2 gen 2 digitizer, which
+drifted by −293 to −354 ppm per code. The earlier default −0.00026735
+over-compensated by about 70 %; a saved value equal to it, in the application
+settings or a configuration file, is replaced by the new default when loaded.
+One ADS5407 code is about 1.1 °C, so the correction moves the gain in steps of
+about 320 ppm.
 
 Use a validated calibration and check the correction's source and diagnostics.
 Do not assume a correction fitted for one detector or gain setting applies to

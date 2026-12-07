@@ -50,9 +50,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - While the declaration is `unknown`, as on every current image, the
     existing default decoder for HW101/SW103023–25 stays selected and is
     labelled unverified.
+- **MCA temperature correction default is −0.00016 per ADS5407 code**
+  (Gitea issue #6). The previous −0.00026735 over-compensated by about 70 %:
+  between ADS5407 codes 44 and 71 a 350 mV peak moved −45 channels with it and
+  +55.5 channels without correction. Rescaled to the new value, the same
+  events move about −4 channels (0.15 FWHM).
+  - Measured on both channels of a D2 gen 2 digitizer: gain drift −293 to
+    −354 ppm per code, so the base coefficient is half of it.
+  - A saved coefficient equal to the old default is replaced when loaded:
+    from the application settings, from configuration files and from the
+    automatic per-device snapshots. Any other saved value is kept.
+  - The correction loop stays enabled by default. The MCA gain-drift example
+    now uses the same defaults when the saved configuration has no
+    correction settings; before, it ran without correction.
+  - The offset term (default 7) is unchanged; whether it is needed with the
+    DC blocker is still being measured.
 
 ### Fixed
 
+- **Temperature-correction help states the real coefficient limits** — the
+  applied coefficient must stay within −0.5…0.49997 (input-filter gain
+  `0.5 − c` in (0, 1]), as nlab already enforced; the help said −1…0.99997.
 - **Dose calibration log no longer labels raw sensor codes as °C** — the
   `adc_temperature_c` column held the ADS5407 register code, for which TI
   publishes no conversion, under a °C heading.

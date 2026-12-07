@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
+import pytest
+from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import QWidget
+from pytestqt.qtbot import QtBot
+
+from nlab import settings_keys
+from nlab.controllers import global_controller as global_controller_module
 from nlab.controllers.global_controller import GlobalController
 from nlab.hardware.digitizer.diagnostics import GlobalDiagnosticReading
+from nlab.ui.ui_global_view import Ui_GlobalView
 
 
 class _Sync:
@@ -171,3 +180,105 @@ def test_shared_settings_refuse_armed_channels_before_routing_writes() -> None:
     with pytest.raises(RuntimeError, match="Stop both MCAs"):
         controller.apply_hardware_configuration_settings({"trigger_source": 1, "enabled": False})
     assert sync.events == []
+
+
+def _temperature_controller(
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stored: dict[str, object],
+) -> tuple[GlobalController, Path]:
+    """A controller with the real Global form and an isolated settings file."""
+    path = tmp_path / "nlab.ini"
+    seed = QSettings(str(path), QSettings.Format.IniFormat)
+    for key, value in stored.items():
+        seed.setValue(key, value)
+    seed.sync()
+    monkeypatch.setattr(
+        global_controller_module,
+        "QSettings",
+        lambda: QSettings(str(path), QSettings.Format.IniFormat),
+    )
+    view = QWidget()
+    qtbot.addWidget(view)
+    ui = Ui_GlobalView()
+    ui.setupUi(view)
+    controller: Any = GlobalController.__new__(GlobalController)
+    controller.ui = ui
+    controller._test_view = view  # keep the form's widgets alive
+    controller._temperature_worker = None
+    return cast(GlobalController, controller), path
+
+
+def _stored_coefficient(path: Path) -> float:
+    settings = QSettings(str(path), QSettings.Format.IniFormat)
+    return cast(
+        float,
+        settings.value(settings_keys.GLOBAL_TEMPERATURE_COEFFICIENT, type=float),
+    )
+
+
+def test_fresh_settings_enable_correction_with_measured_default(
+    qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    controller, _path = _temperature_controller(qtbot, monkeypatch, tmp_path, {})
+
+    controller._load_settings()
+
+    assert controller.ui.spinTempCoeff.value() == -0.00016
+    assert controller.ui.spinTempOffset.value() == 7
+    assert controller.ui.cbTemperatureCorrectionEnabled.isChecked()
+
+
+def test_saved_former_default_coefficient_is_replaced_once(
+    qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    controller, path = _temperature_controller(
+        qtbot, monkeypatch, tmp_path,
+        {settings_keys.GLOBAL_TEMPERATURE_COEFFICIENT: -0.00026735},
+    )
+
+    controller._load_settings()
+
+    assert controller.ui.spinTempCoeff.value() == -0.00016
+    assert _stored_coefficient(path) == -0.00016
+
+
+def test_saved_user_choices_are_kept(
+    qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    controller, path = _temperature_controller(
+        qtbot, monkeypatch, tmp_path,
+        {
+            settings_keys.GLOBAL_TEMPERATURE_COEFFICIENT: -1.84e-4,
+            settings_keys.GLOBAL_TEMPERATURE_ENABLED: False,
+        },
+    )
+
+    controller._load_settings()
+
+    assert controller.ui.spinTempCoeff.value() == -1.84e-4
+    assert _stored_coefficient(path) == -1.84e-4
+    assert not controller.ui.cbTemperatureCorrectionEnabled.isChecked()
+
+
+@pytest.mark.parametrize(
+    ("loaded", "expected"),
+    [(-0.00026735, -0.00016), (-1.84e-4, -1.84e-4)],
+)
+def test_configuration_documents_replace_only_the_former_default(
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    loaded: float,
+    expected: float,
+) -> None:
+    # Configuration files and automatic per-device snapshots saved by nlab
+    # 0.9.9 and earlier hold the former default; loading one must not undo
+    # the settings migration.
+    controller, path = _temperature_controller(qtbot, monkeypatch, tmp_path, {})
+
+    controller.apply_configuration_settings({"temperature_coefficient": loaded})
+
+    assert controller.ui.spinTempCoeff.value() == expected
+    assert _stored_coefficient(path) == expected

@@ -22,6 +22,7 @@ from nlab.workers.temperature_correction_worker import (
     T_MAX,
     TemperatureCorrectionReadback,
     TemperatureCorrectionWorker,
+    migrate_legacy_coefficient,
 )
 from nlab.workers.worker_thread import create_worker_thread, join_worker_thread
 
@@ -125,6 +126,11 @@ class GlobalController(QWidget):
                 type=float,
             ),
         )
+        migrated = self._migrated_temperature_coefficient(coefficient, "saved settings")
+        if migrated != coefficient:
+            # One-time: the replaced value is stored so a later start is unchanged.
+            settings.setValue(self._TEMPERATURE_COEFFICIENT_SETTINGS_KEY, migrated)
+            coefficient = migrated
         offset = cast(
             int,
             settings.value(
@@ -228,6 +234,22 @@ class GlobalController(QWidget):
         self.ui.spinDiagnosticsInterval.valueChanged.connect(
             self._on_diagnostics_interval_changed,
         )
+
+    @staticmethod
+    def _migrated_temperature_coefficient(coefficient: float, source: str) -> float:
+        """Replace the superseded default base coefficient (nlab issue #6).
+
+        Applies to QSettings and to configuration documents, including the
+        automatic per-device snapshots, which would otherwise restore it.
+        """
+        migrated = migrate_legacy_coefficient(coefficient)
+        if migrated != coefficient:
+            log.info(
+                "MCA temperature correction: %s held the former default base "
+                "coefficient %g, which over-compensates by about 70 %%; using %g",
+                source, coefficient, migrated,
+            )
+        return migrated
 
     def _set_temperature_status(self, message: str, *, error: bool = False) -> None:
         self.ui.lblTemperatureStatus.setText(message)
@@ -486,7 +508,10 @@ class GlobalController(QWidget):
         if "diagnostics_interval_ms" in settings:
             self.ui.spinDiagnosticsInterval.setValue(int(settings["diagnostics_interval_ms"]))
         if "temperature_coefficient" in settings:
-            self.ui.spinTempCoeff.setValue(float(settings["temperature_coefficient"]))
+            coefficient = self._migrated_temperature_coefficient(
+                float(settings["temperature_coefficient"]), "configuration"
+            )
+            self.ui.spinTempCoeff.setValue(coefficient)
             self._on_temperature_coefficient_changed()
         if "temperature_offset" in settings:
             self.ui.spinTempOffset.setValue(int(settings["temperature_offset"]))

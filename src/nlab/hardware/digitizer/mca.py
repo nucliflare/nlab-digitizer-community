@@ -84,8 +84,12 @@ MCA_PARAMETER_SPECS: dict[MCAParam, ParameterSpec] = {
     MCAParam.GLOBAL_ENABLE: ListSpec(items=(False, True), default=False),
     # vdpp-input-filter.c (PetaLinux d7b19a8, F1) rejects raw values outside
     # -16384..16383 with ERANGE: the HLS gain 0.5 - c must stay in (0, 1].
+    # The default is the base coefficient per ADS5407 code. Relative gain is
+    # 1 - 2k(code - T_MAX); nlab issue #6 measured -293..-354 ppm per code on
+    # both D2 gen 2 channels, so k = drift / 2. The earlier -0.00026735
+    # over-compensated by about 70 % (see LEGACY_DEFAULT_COEFFICIENT).
     MCAParam.TEMP_COEFF: RangeSpec(
-        min_val=-0.5, max_val=16383 / 32768, step=2**-15, default=-0.00026735,
+        min_val=-0.5, max_val=16383 / 32768, step=2**-15, default=-0.00016,
     ),
     MCAParam.TEMP_OFFSET: RangeSpec(min_val=-32768, max_val=32767, step=1, default=7),
     MCAParam.TRAPEZ_ENABLE: ListSpec(items=(False, True), default=False),
