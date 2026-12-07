@@ -36,7 +36,12 @@ from nlab.analysis.energy_calibration import (
     EnergyCalibration,
     SpectrumSnapshot,
 )
-from nlab.analysis.peak_fitting import BackgroundModel, PeakFitResult, PeakFitSpec
+from nlab.analysis.peak_fitting import (
+    BackgroundModel,
+    PeakFitResult,
+    PeakFitSpec,
+    peak_energy_columns,
+)
 from nlab.analysis.spectrum import Spectrum
 
 _EWT_URL = "https://ewt.tech"
@@ -114,7 +119,7 @@ def export_peak_fit_report(
     )
     created_utc = datetime.now(UTC).isoformat(timespec="seconds")
     _write_peak_curve_csv(bundle.spectrum_fit_csv, request)
-    _write_peak_results_csv(bundle.peaks_csv, request.result)
+    _write_peak_results_csv(bundle.peaks_csv, request.result, request.spectrum.energy_unit)
     _write_parameters_csv(bundle.parameters_csv, request.result)
     _write_peak_metadata(bundle.metadata_json, request, created_utc)
     _write_peak_pdf(bundle.pdf, request, created_utc)
@@ -199,7 +204,8 @@ def _write_peak_curve_csv(path: Path, request: PeakFitReportRequest) -> None:
             )
 
 
-def _write_peak_results_csv(path: Path, result: PeakFitResult) -> None:
+def _write_peak_results_csv(path: Path, result: PeakFitResult, energy_unit: str) -> None:
+    energy_column, fwhm_column = peak_energy_columns(energy_unit)
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(
@@ -207,10 +213,10 @@ def _write_peak_results_csv(path: Path, result: PeakFitResult) -> None:
                 "peak",
                 "center",
                 "center_stderr",
-                "energy_kev",
+                energy_column,
                 "sigma",
                 "fwhm",
-                "energy_fwhm_kev",
+                fwhm_column,
                 "area",
                 "statistic",
                 "area_stderr",
@@ -270,6 +276,7 @@ def _write_peak_metadata(
             "label": request.spectrum.label,
             "source": request.spectrum.source,
             "axis_unit": request.spectrum.axis_unit,
+            "energy_unit": request.spectrum.energy_unit,
             "poisson_counts": request.spectrum.poisson_counts,
             "metadata": request.spectrum.metadata,
             "history": request.spectrum.history,

@@ -413,8 +413,15 @@ def canonical_nuclide(value: str) -> str:
 
 
 def has_usable_energy_axis(spectrum: Spectrum | None) -> bool:
-    """Return whether reference energies can be located on this spectrum."""
+    """Return whether reference energies can be located on this spectrum.
+
+    Reference lines are photon energies in keV. A keVee axis is electron-
+    equivalent light output, which is not proportional to photon energy for
+    organic scintillators, so photon lines cannot be placed on it.
+    """
     if spectrum is None or bool(spectrum.metadata.get("calibration_stale", False)):
+        return False
+    if spectrum.energy_unit == "keVee":
         return False
     return spectrum.axis_unit == "keV" or spectrum.energy_kev is not None
 

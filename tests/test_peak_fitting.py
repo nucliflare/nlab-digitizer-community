@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 
@@ -158,5 +159,34 @@ def test_peak_fit_reports_export_to_json_and_csv_without_overwrite(tmp_path: Pat
     assert document["reference_overlay"]["nuclides"] == ["Na-22"]
     assert document["peaks"][0]["center"] == pytest.approx(180, abs=0.2)
     assert csv_path.read_text(encoding="utf-8").splitlines()[0].startswith("peak,center")
+    assert "energy_kev" in csv_path.read_text(encoding="utf-8").splitlines()[0]
+    assert document["spectrum"]["energy_unit"] == "keV"
     with pytest.raises(FileExistsError):
         export_peak_fit_result(json_path, spectrum=spectrum, spec=spec, result=result)
+
+
+def test_kevee_peak_fit_exports_do_not_label_light_output_as_kev(tmp_path: Path) -> None:
+    source = _synthetic([(80_000, 180, 7)])
+    spectrum = Spectrum.create(
+        label="light output",
+        x=source.x,
+        counts=source.counts,
+        source="csv",
+        metadata={"energy_unit": "keVee"},
+        energy_kev=source.energy_kev,
+    )
+    spec = PeakFitSpec(fit_min=130, fit_max=230, peak_centers=(180,))
+    result = fit_spectrum_peaks(spectrum, spec)
+    csv_path = tmp_path / "fit.csv"
+    json_path = tmp_path / "fit.json"
+
+    export_peak_fit_result(csv_path, spectrum=spectrum, spec=spec, result=result)
+    export_peak_fit_result(json_path, spectrum=spectrum, spec=spec, result=result)
+
+    with csv_path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows[0]["light_output_kevee"] != ""
+    assert rows[0]["light_output_fwhm_kevee"] != ""
+    assert not any("kev" in name and "kevee" not in name for name in rows[0])
+    document = json.loads(json_path.read_text(encoding="utf-8"))
+    assert document["spectrum"]["energy_unit"] == "keVee"

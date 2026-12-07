@@ -1422,6 +1422,20 @@ Energy calibration determines physical energy coordinates. Reference lines are
 identification aids, not automatic proof of an isotope. Export the fit snapshot
 and diagnostics when reporting peak measurements.
 
+Photon reference lines are in keV, so they are not drawn on a keVee
+(light-output) axis. Spectra on keV and keVee energy axes are neither overlaid
+nor combined; channel arithmetic between them keeps no energy axis.
+
+N42.42 files store counts. A normalized spectrum (counts/s or a fraction) is
+refused rather than written as counts; export it as CSV, which keeps its values,
+variances and operation history. N42 channel *k* spans the energies at channel
+positions *k* and *k* + 1, and its energy is their midpoint, so coefficient and
+boundary calibrations give the same axis. N42 files from nlab 0.9.9 and earlier
+are recognised and read as they were written. A file with non-zero
+`EnergyDeviationValues` energy corrections opens on its channel axis with a
+load warning, because the corrections are not applied yet. keVee survives N42
+export and import, and peak-fit exports label keVee values as keVee.
+
 **References** — Peak models, Poisson fitting and decay-data sources.
 
 - Gilmore, G., Joss, D. (2024). *Practical Gamma-ray Spectrometry*, 3rd ed. Wiley. doi:10.1002/9781394286577

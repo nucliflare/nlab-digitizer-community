@@ -219,6 +219,17 @@ def fit_spectrum_peaks(
     )
 
 
+def peak_energy_columns(energy_unit: str) -> tuple[str, str]:
+    """CSV column names for a peak's calibrated centre and FWHM in ``energy_unit``.
+
+    A keVee calibration gives electron-equivalent light output, so its columns
+    must not be named as keV energies.
+    """
+    if energy_unit == "keVee":
+        return "light_output_kevee", "light_output_fwhm_kevee"
+    return "energy_kev", "energy_fwhm_kev"
+
+
 def export_peak_fit_result(
     path: Path,
     *,
@@ -236,6 +247,7 @@ def export_peak_fit_result(
                 "id": spectrum.spectrum_id,
                 "label": spectrum.label,
                 "source": spectrum.source,
+                "energy_unit": spectrum.energy_unit,
                 "metadata": spectrum.metadata,
                 "history": spectrum.history,
             },
@@ -259,6 +271,7 @@ def export_peak_fit_result(
             json.dump(document, output, indent=2, default=str)
         return
     if path.suffix.lower() == ".csv":
+        energy_column, fwhm_column = peak_energy_columns(spectrum.energy_unit)
         with path.open("x", encoding="utf-8", newline="") as output:
             writer = csv.writer(output)
             writer.writerow(
@@ -266,9 +279,9 @@ def export_peak_fit_result(
                     "peak",
                     "center",
                     "center_stderr",
-                    "energy_kev",
+                    energy_column,
                     "fwhm",
-                    "energy_fwhm_kev",
+                    fwhm_column,
                     "area",
                     "area_stderr",
                     "resolution_percent",

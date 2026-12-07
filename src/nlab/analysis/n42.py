@@ -6,6 +6,24 @@ External entities, schemas, and location hints are never resolved.
 
 The format is defined by ANSI/IEEE N42.42-2020; NIST publishes its schemas.
 
+Channel convention.  The schema annotations define the channel position
+``C`` of ``CoefficientValues`` with "the first channel starts at 0.0"
+(``EnergyDeviationValues``) and ``EnergyBoundaryValues`` as "the energy of the
+start of each channel ... and the end of the last channel".  Channel ``k``
+therefore spans ``E(k)`` to ``E(k + 1)`` in both representations, and this
+module takes a channel's energy as the midpoint of those two energies, so a
+coefficient calibration and the boundary list it implies give the same axis.
+NIST's Annex B example (CoefficientValues -21.8 12.1 6.55e-3) and its
+alternate-energy-calibration variant agree with this to the 0.001 keV
+rounding of the boundary file, except for the first two boundaries, which
+that file raises from -21.8 and -9.7 keV to non-negative values.
+
+nlab 0.7.2-0.9.9 wrote coefficients that give the bin centre at the integer
+channel index, and boundaries halfway between neighbouring centres, without
+saying so.  Their documents carry this module's creator name and lack the
+channel-convention remark that later exports add, which is how the reader
+recognises and decodes them as they were written.
+
 References
 ----------
 ANSI/IEEE N42.42-2020. American National Standard Data Format for
@@ -44,6 +62,22 @@ N42_NAMESPACE = "http://physics.nist.gov/N42/2011/N42"
 _Q = f"{{{N42_NAMESPACE}}}"
 _MAX_XML_BYTES = 64 * 1024 * 1024
 _MAX_CHANNELS = 10_000_000
+_CREATOR_NAME = "Nuclear Lab Digitizer Community Edition"
+_KEVEE_REMARK = (
+    "Energy values are electron-equivalent light output (keVee) from a "
+    "Compton-edge calibration, not deposited photon energy in keV."
+)
+_CHANNEL_CONVENTION_REMARK = (
+    "Channel positions follow ANSI/IEEE N42.42: the first channel starts at "
+    "position 0.0, channel k spans positions k to k+1, and a channel's energy is "
+    "the midpoint of its start and end energies."
+)
+_STANDARD_CONVENTION = "ANSI/IEEE N42.42 channel start"
+_LEGACY_CONVENTION = "nlab 0.9.9 and earlier: channel centre"
+# Agreement, relative to the largest energy, required before an exported
+# calibration is accepted as reproducing the spectrum's bin-centre energies:
+# a few hundred float64 rounding steps, far below any physical resolution.
+_CENTRE_TOLERANCE = 1e-12
 _DURATION_RE = re.compile(
     r"P(?:(?P<days>\d+(?:\.\d+)?)D)?(?:T(?:(?P<hours>\d+(?:\.\d+)?)H)?"
     r"(?:(?P<minutes>\d+(?:\.\d+)?)M)?(?:(?P<seconds>\d+(?:\.\d+)?)S)?)?"
@@ -115,7 +149,11 @@ def load_n42_spectra(path: Path) -> list[Spectrum]:
         assert channel_data is not None  # Required by the validated schema.
         counts = _decode_channel_data(channel_data)
         channels = np.arange(len(counts), dtype=np.float64)
-        energy, calibration_metadata = _calibrated_energies(calibration, channels)
+        axis = _calibration_axis(
+            calibration,
+            len(counts),
+            legacy_nlab=_legacy_nlab_calibration(root, calibration),
+        )
 
         elapsed_s = _duration_child(context, "RealTimeDuration")
         live_time_s = _duration_child(element, "LiveTimeDuration")
@@ -141,8 +179,10 @@ def load_n42_spectra(path: Path) -> list[Spectrum]:
             "n42_detector": detector,
             "elapsed_s": elapsed_s,
             "live_time_s": live_time_s,
-            **calibration_metadata,
+            **axis.metadata,
         }
+        if axis.warnings:
+            metadata["import_warnings"] = list(axis.warnings)
         spectra.append(
             Spectrum.create(
                 label=label,
@@ -151,7 +191,7 @@ def load_n42_spectra(path: Path) -> list[Spectrum]:
                 axis_unit="channel",
                 source="n42",
                 metadata=metadata,
-                energy_kev=energy,
+                energy_kev=axis.energy,
                 poisson_counts=bool(
                     np.all(counts >= 0)
                     and np.allclose(counts, np.rint(counts), rtol=0, atol=1e-12)
@@ -198,6 +238,16 @@ def export_n42_peak_fit(
     _sub(version, "AnalysisAlgorithmComponentVersion", _version.__version__)
     _sub(analysis, "AnalysisResultStatusCode", "Success" if result.success else "Failure")
     peaks_element = ET.SubElement(analysis, _Q + "SpectrumPeakAnalysisResults")
+    unit = spectrum.energy_unit
+    if unit == "keVee":
+        # The schema documents keV for these fields; say plainly that they
+        # hold light output and label each value with its real unit.
+        _sub(
+            peaks_element,
+            "Remark",
+            "Peak energy and FWHM values are electron-equivalent light output (keVee) "
+            "on a Compton-edge calibration, not photon energy in keV.",
+        )
     for peak in result.peaks:
         energy_kev = peak.energy_kev
         if energy_kev is None:
@@ -205,12 +255,12 @@ def export_n42_peak_fit(
         if energy_kev is None or not math.isfinite(energy_kev) or energy_kev <= 0:
             raise ValueError("N42 peak export requires positive calibrated peak energies")
         peak_element = ET.SubElement(peaks_element, _Q + "SpectrumPeak")
-        _sub(peak_element, "SpectrumPeakEnergyValue", _number(energy_kev), units="keV")
+        _sub(peak_element, "SpectrumPeakEnergyValue", _number(energy_kev), units=unit)
         fwhm_kev = peak.energy_fwhm_kev
         if fwhm_kev is None:
             fwhm_kev = _energy_width(spectrum, peak.center, peak.fwhm)
         if fwhm_kev is not None and math.isfinite(fwhm_kev) and fwhm_kev > 0:
-            _sub(peak_element, "SpectrumPeakFWHMValue", _number(fwhm_kev), units="keV")
+            _sub(peak_element, "SpectrumPeakFWHMValue", _number(fwhm_kev), units=unit)
         if math.isfinite(peak.area) and peak.area >= 0:
             _sub(peak_element, "SpectrumPeakNetAreaValue", _number(peak.area))
         if (
@@ -358,9 +408,10 @@ def _validate_supported_semantics(root: ET.Element) -> None:
                 )
             if np.any(np.diff(values) <= 0):
                 raise N42ValidationError("EnergyBoundaryValues must be strictly increasing")
-        _calibrated_energies(
+        _calibration_axis(
             calibration,
-            np.arange(len(counts), dtype=np.float64),
+            len(counts),
+            legacy_nlab=_legacy_nlab_calibration(root, calibration),
         )
 
 
@@ -404,32 +455,159 @@ def _decode_channel_data(element: ET.Element) -> np.ndarray:
     return np.asarray(values, dtype=np.float64)
 
 
-def _calibrated_energies(
+@dataclass(frozen=True)
+class _CalibrationAxis:
+    """Bin-centre energies decoded from one EnergyCalibration, or why there are none."""
+
+    energy: np.ndarray | None
+    metadata: dict[str, object]
+    warnings: tuple[str, ...] = ()
+
+
+def _legacy_nlab_calibration(root: ET.Element, calibration: ET.Element) -> bool:
+    """Return whether nlab 0.9.9 or earlier wrote this calibration (channel-centre convention)."""
+    return _child_text(root, "RadInstrumentDataCreatorName") == _CREATOR_NAME and not _has_remark(
+        calibration, _CHANNEL_CONVENTION_REMARK
+    )
+
+
+def _calibration_axis(
     calibration: ET.Element,
-    channels: np.ndarray,
-) -> tuple[np.ndarray, dict[str, object]]:
+    channel_count: int,
+    *,
+    legacy_nlab: bool,
+) -> _CalibrationAxis:
+    metadata: dict[str, object] = {
+        "n42_channel_convention": _LEGACY_CONVENTION if legacy_nlab else _STANDARD_CONVENTION,
+    }
+    if _has_remark(calibration, _KEVEE_REMARK):
+        metadata["energy_unit"] = "keVee"
     coefficients = calibration.find(_Q + "CoefficientValues")
     if coefficients is not None:
         values = _double_list(coefficients.text, field="CoefficientValues")
-        energy = np.asarray(np.polynomial.polynomial.polyval(channels, values), dtype=np.float64)
-        metadata: dict[str, object] = {
-            "energy_calibration_coefficients_kev": values.tolist(),
-        }
+        metadata["n42_coefficient_values_kev"] = values.tolist()
+        if legacy_nlab:
+            centre_coefficients = values
+            energy = np.asarray(
+                np.polynomial.polynomial.polyval(np.arange(channel_count), values),
+                dtype=np.float64,
+            )
+        else:
+            centre_coefficients = _centre_coefficients(values)
+            edges = np.asarray(
+                np.polynomial.polynomial.polyval(np.arange(channel_count + 1), values),
+                dtype=np.float64,
+            )
+            energy = (edges[:-1] + edges[1:]) / 2.0
+        calibration_key = "energy_calibration_coefficients_kev"
+        # Coefficients mapping this spectrum's channel index to its bin-centre energy.
+        calibration_value = centre_coefficients.tolist()
     else:
         boundaries = calibration.find(_Q + "EnergyBoundaryValues")
         if boundaries is None:
             raise N42ValidationError("EnergyCalibration has no supported calibration values")
         edges = _double_list(boundaries.text, field="EnergyBoundaryValues")
-        if len(edges) != len(channels) + 1:
+        if len(edges) != channel_count + 1:
             raise N42ValidationError("EnergyBoundaryValues length does not match ChannelData")
-        energy = (edges[:-1] + edges[1:]) / 2.0
-        metadata = {"energy_calibration_boundaries_kev": edges.tolist()}
-    if not np.all(np.isfinite(energy)) or (len(energy) > 1 and np.any(np.diff(energy) <= 0)):
-        raise N42ValidationError("N42 energy calibration is not finite and strictly increasing")
+        legacy_energy = _legacy_boundary_centres(edges) if legacy_nlab else None
+        energy = legacy_energy if legacy_energy is not None else (edges[:-1] + edges[1:]) / 2.0
+        calibration_key = "energy_calibration_boundaries_kev"
+        calibration_value = edges.tolist()
     date = _child_text(calibration, "CalibrationDateTime")
     if date:
         metadata["energy_calibration_datetime"] = date
-    return energy, metadata
+
+    correction = _energy_correction_warning(calibration, metadata)
+    if correction is not None:
+        # The uncorrected axis would be wrong by the deviation; keep channels
+        # and the raw calibration values for provenance only.
+        metadata[f"n42_uncorrected_{calibration_key}"] = calibration_value
+        return _CalibrationAxis(energy=None, metadata=metadata, warnings=(correction,))
+    if not np.all(np.isfinite(energy)) or (len(energy) > 1 and np.any(np.diff(energy) <= 0)):
+        raise N42ValidationError("N42 energy calibration is not finite and strictly increasing")
+    metadata[calibration_key] = calibration_value
+    return _CalibrationAxis(energy=energy, metadata=metadata)
+
+
+def _energy_correction_warning(
+    calibration: ET.Element,
+    metadata: dict[str, object],
+) -> str | None:
+    """Explain why non-zero EnergyDeviationValues keep the channel axis.
+
+    The schema defines E = E_predicted + deviation, interpolated over
+    EnergyValues; nlab does not apply that correction yet.
+    """
+    deviation_element = calibration.find(_Q + "EnergyDeviationValues")
+    if deviation_element is None:
+        return None
+    deviations = _double_list(deviation_element.text, field="EnergyDeviationValues")
+    energy_element = calibration.find(_Q + "EnergyValues")
+    if energy_element is not None:
+        metadata["n42_energy_values_kev"] = _double_list(
+            energy_element.text, field="EnergyValues"
+        ).tolist()
+    metadata["n42_energy_deviation_values_kev"] = deviations.tolist()
+    if not np.any(deviations):
+        return None
+    largest = float(np.max(np.abs(deviations)))
+    return (
+        f"N42 EnergyCalibration {calibration.get('id', '')!r} has non-zero "
+        f"EnergyDeviationValues (energy corrections up to {largest:g} keV). nlab does not "
+        "apply N42 energy corrections yet, so the spectrum keeps its channel axis instead "
+        "of showing uncorrected energies."
+    )
+
+
+def _centre_coefficients(values: np.ndarray) -> np.ndarray:
+    """Map N42 channel-start coefficients to coefficients of channel-index bin centres.
+
+    The midpoint of p(k) and p(k + 1) for p = p0 + p1 C + p2 C^2 is
+    (p0 + p1/2 + p2/2) + (p1 + p2) k + p2 k^2.
+    """
+    p0, p1, p2 = np.pad(values, (0, max(0, 3 - len(values))))[:3]
+    return np.asarray((p0 + p1 / 2.0 + p2 / 2.0, p1 + p2, p2), dtype=np.float64)
+
+
+def _channel_start_coefficients(centre: np.ndarray) -> np.ndarray:
+    """Inverse of :func:`_centre_coefficients`."""
+    q0, q1, q2 = np.pad(centre, (0, max(0, 3 - len(centre))))[:3]
+    return np.asarray((q0 - q1 / 2.0, q1 - q2, q2), dtype=np.float64)
+
+
+def _legacy_boundary_centres(edges: np.ndarray) -> np.ndarray | None:
+    """Recover the centres nlab 0.9.9 and earlier wrote as midpoint boundaries.
+
+    That writer stored b[0] = 2 c[0] - b[1], b[i] = (c[i-1] + c[i]) / 2 and
+    b[n] = 2 c[n-1] - b[n-1], so c[0] = (b[0] + b[1]) / 2 and
+    c[i] = 2 b[i] - c[i-1].  The last centre must also be the midpoint of the
+    last two boundaries; otherwise the boundaries came from elsewhere (an
+    imported file passed through unchanged) and ``None`` selects midpoints.
+    """
+    count = len(edges) - 1
+    if count < 2:
+        return None
+    signs = np.where(np.arange(count) % 2 == 0, 1.0, -1.0)
+    first = (edges[0] + edges[1]) / 2.0
+    alternating = np.concatenate(([0.0], np.cumsum(2.0 * signs[1:] * edges[1:count])))
+    centres = signs * (first + alternating)
+    tolerance = _CENTRE_TOLERANCE * max(1.0, float(np.max(np.abs(edges))))
+    if (
+        not np.all(np.isfinite(centres))
+        or abs(float(centres[-1]) - float(edges[-2] + edges[-1]) / 2.0) > tolerance
+        or np.any(centres <= edges[:-1])
+        or np.any(centres >= edges[1:])
+    ):
+        return None
+    return np.asarray(centres, dtype=np.float64)
+
+
+def _has_remark(element: ET.Element, text: str) -> bool:
+    expected = " ".join(text.split())
+    return any(
+        " ".join((remark.text or "").split()) == expected
+        for remark in element.findall(_Q + "Remark")
+    )
 
 
 def _build_document(
@@ -437,6 +615,15 @@ def _build_document(
     *,
     export_metadata: N42ExportMetadata | None,
 ) -> tuple[ET.Element, str]:
+    counts_unit = spectrum.counts_unit
+    if counts_unit != "counts":
+        # N42 ChannelData is "the number of counts per channel" and carries no
+        # unit or variance; a reader would take these values for raw counts.
+        raise ValueError(
+            "N42 ChannelData holds counts per channel, but this spectrum's values are "
+            f"{counts_unit}. Export the spectrum before normalization, or use CSV, which "
+            "keeps normalized values, their variances and the operation history."
+        )
     if bool(spectrum.metadata.get("calibration_stale")):
         raise ValueError("N42 export refuses a stale energy calibration")
     if not np.all(np.isfinite(spectrum.counts)) or np.any(spectrum.counts < 0):
@@ -457,7 +644,7 @@ def _build_document(
         _Q + "RadInstrumentData",
         {"n42DocUUID": str(uuid4()), "n42DocDateTime": _utc_now()},
     )
-    _sub(root, "RadInstrumentDataCreatorName", "Nuclear Lab Digitizer Community Edition")
+    _sub(root, "RadInstrumentDataCreatorName", _CREATOR_NAME)
     instrument = ET.SubElement(root, _Q + "RadInstrumentInformation", {"id": "Instrument-1"})
     _sub(instrument, "RadInstrumentManufacturerName", metadata.instrument_manufacturer)
     _sub(instrument, "RadInstrumentIdentifier", metadata.instrument_identifier)
@@ -476,12 +663,9 @@ def _build_document(
 
     calibration = ET.SubElement(root, _Q + "EnergyCalibration", {"id": "EnergyCalibration-1"})
     if spectrum.energy_unit == "keVee":
-        _sub(
-            calibration,
-            "Remark",
-            "Energy values are electron-equivalent light output (keVee) from a "
-            "Compton-edge calibration, not deposited photon energy in keV.",
-        )
+        _sub(calibration, "Remark", _KEVEE_REMARK)
+    # Also marks the document as not using the 0.9.9-and-earlier convention.
+    _sub(calibration, "Remark", _CHANNEL_CONVENTION_REMARK)
     _sub(calibration, calibration_kind, _format_values(calibration_values))
     calibration_date = _calibration_datetime(spectrum)
     if calibration_date:
@@ -509,103 +693,169 @@ def _build_document(
 
 
 def _export_calibration(spectrum: Spectrum) -> tuple[str, np.ndarray]:
-    nested = spectrum.metadata.get("energy_calibration")
-    if isinstance(nested, Mapping):
-        raw = nested.get("coefficients_kev")
-        if isinstance(raw, list | tuple):
-            coefficients = np.asarray(raw, dtype=np.float64)
-            reference = nested.get("fingerprint")
-            reference_binning = reference.get("binning") if isinstance(reference, Mapping) else None
-            current_binning = spectrum.metadata.get("binning")
-            if (
-                isinstance(reference_binning, int)
-                and not isinstance(reference_binning, bool)
-                and isinstance(current_binning, int)
-                and not isinstance(current_binning, bool)
-            ):
-                scale = 2.0 ** (current_binning - reference_binning)
-                coefficients = coefficients * np.power(scale, np.arange(len(coefficients)))
-            return _checked_coefficients(coefficients, spectrum)
-    raw_coefficients = spectrum.metadata.get("energy_calibration_coefficients_kev")
-    if isinstance(raw_coefficients, list | tuple):
-        return _checked_coefficients(np.asarray(raw_coefficients, dtype=np.float64), spectrum)
+    """Describe the spectrum's displayed bin-centre energies in N42.42 terms.
+
+    The displayed axis (``x`` on an energy axis, otherwise ``energy_kev``) is
+    what the workbench and the native CSV keep, so the exported calibration
+    must reproduce it: a reader taking each channel's energy as the midpoint
+    of its N42 start and end energies gets these centres back.  A quadratic
+    centre sequence (raw channels, crops, complete rebin groups) is written as
+    channel-start CoefficientValues; anything else, such as a rebin with a
+    shorter last group, as EnergyBoundaryValues.
+    """
+    centres = spectrum.x if spectrum.axis_unit == "keV" else spectrum.energy_kev
+    if centres is None:
+        reasons = _metadata_text_list(spectrum, "import_warnings")
+        detail = f" ({' '.join(reasons)})" if reasons else ""
+        raise ValueError(f"N42 export requires an applied energy calibration{detail}")
+    centres = np.asarray(centres, dtype=np.float64)
+    if len(centres) < 2:
+        raise ValueError("N42 energy export requires at least two spectrum bins")
+    if not np.all(np.isfinite(centres)) or np.any(np.diff(centres) <= 0):
+        raise ValueError("N42 energy calibration must be finite and strictly increasing")
+    tolerance = _CENTRE_TOLERANCE * max(1.0, float(np.max(np.abs(centres))))
+
     raw_boundaries = spectrum.metadata.get("energy_calibration_boundaries_kev")
     if isinstance(raw_boundaries, list | tuple):
+        # An imported boundary list is written back unchanged while it still
+        # describes this spectrum's bins.
         boundaries = np.asarray(raw_boundaries, dtype=np.float64)
-        if boundaries.shape == (len(spectrum.counts) + 1,):
-            return _checked_boundaries(boundaries, spectrum)
-    energy = spectrum.x if spectrum.axis_unit == "keV" else spectrum.energy_kev
-    if energy is None:
-        raise ValueError("N42 export requires an applied energy calibration")
-    return _boundaries_from_centers(np.asarray(energy, dtype=np.float64), spectrum)
+        if (
+            boundaries.shape == (len(centres) + 1,)
+            and np.all(np.isfinite(boundaries))
+            and np.all(boundaries >= 0)
+            and np.all(np.diff(boundaries) > 0)
+            and _reproduces(centres, (boundaries[:-1] + boundaries[1:]) / 2.0, tolerance)
+        ):
+            return "EnergyBoundaryValues", boundaries
 
-
-def _boundaries_from_centers(
-    centers: np.ndarray,
-    spectrum: Spectrum,
-) -> tuple[str, np.ndarray]:
-    centers = np.asarray(centers, dtype=np.float64)
-    if len(centers) < 2:
-        raise ValueError("N42 energy-boundary export requires at least two spectrum bins")
-    midpoints = (centers[:-1] + centers[1:]) / 2.0
-    boundaries = np.concatenate(
-        (
-            [centers[0] - (midpoints[0] - centers[0])],
-            midpoints,
-            [centers[-1] + (centers[-1] - midpoints[-1])],
+    indices = np.arange(len(centres), dtype=np.float64)
+    best: tuple[float, np.ndarray] | None = None
+    for candidate in _centre_polynomial_candidates(spectrum, centres):
+        fitted = np.polynomial.polynomial.polyval(indices, candidate)
+        error = float(np.max(np.abs(fitted - centres)))
+        if not error <= tolerance or (best is not None and error >= best[0]):
+            continue
+        coefficients = _channel_start_coefficients(candidate)
+        edges = np.polynomial.polynomial.polyval(
+            np.arange(len(centres) + 1, dtype=np.float64),
+            coefficients,
         )
-    )
-    return _checked_boundaries(boundaries, spectrum)
+        if np.all(np.isfinite(edges)) and np.all(np.diff(edges) > 0):
+            best = (error, coefficients)
+    if best is not None:
+        return "CoefficientValues", best[1]
+    return "EnergyBoundaryValues", _boundaries_for_centres(centres, tolerance)
 
 
-def _checked_coefficients(coefficients: np.ndarray, spectrum: Spectrum) -> tuple[str, np.ndarray]:
-    if not 1 <= len(coefficients) <= 3 or not np.all(np.isfinite(coefficients)):
-        raise ValueError("N42 energy calibration coefficients are invalid")
-    if len(coefficients) < 3:
-        coefficients = np.pad(coefficients, (0, 3 - len(coefficients)))
+def _centre_polynomial_candidates(spectrum: Spectrum, centres: np.ndarray) -> list[np.ndarray]:
+    """Quadratics in the exported channel index that may give the bin centres.
+
+    The retained calibration, rebased to the exported channel indices, comes
+    first so exact coefficients survive unchanged; least-squares linear and
+    quadratic fits cover derived axes such as complete rebin groups.
+    """
+    candidates: list[np.ndarray] = []
+    retained = _retained_coefficients(spectrum)
     coordinates = np.asarray(spectrum.x, dtype=np.float64)
-    if len(coordinates) < 2:
-        energy = np.asarray(
-            np.polynomial.polynomial.polyval(coordinates, coefficients),
-            dtype=np.float64,
-        )
-        return _boundaries_from_centers(energy, spectrum)
     steps = np.diff(coordinates)
-    if not np.allclose(steps, steps[0], rtol=1e-10, atol=1e-12):
-        energy = np.asarray(
-            np.polynomial.polynomial.polyval(coordinates, coefficients),
-            dtype=np.float64,
+    if retained is not None and np.allclose(steps, steps[0], rtol=1e-10, atol=1e-12):
+        offset = coordinates[0]
+        scale = steps[0]
+        c0, c1, c2 = retained
+        candidates.append(
+            np.asarray(
+                (
+                    c0 + c1 * offset + c2 * offset**2,
+                    c1 * scale + 2.0 * c2 * offset * scale,
+                    c2 * scale**2,
+                ),
+                dtype=np.float64,
+            )
         )
-        return _boundaries_from_centers(energy, spectrum)
-    offset = coordinates[0]
-    scale = steps[0]
-    c0, c1, c2 = coefficients
-    coefficients = np.asarray(
-        (
-            c0 + c1 * offset + c2 * offset**2,
-            c1 * scale + 2.0 * c2 * offset * scale,
-            c2 * scale**2,
-        ),
-        dtype=np.float64,
-    )
-    energy = np.polynomial.polynomial.polyval(
-        np.arange(len(coordinates), dtype=np.float64),
-        coefficients,
-    )
-    if np.any(energy < 0) or (len(energy) > 1 and np.any(np.diff(energy) <= 0)):
-        raise ValueError("N42 energy calibration must be non-negative and increasing")
-    return "CoefficientValues", coefficients
+    indices = np.arange(len(centres), dtype=np.float64)
+    # Three points always fit a quadratic, so it must also explain a fourth.
+    for degree in (1, 2) if len(centres) >= 4 else (1,):
+        fitted = np.polynomial.polynomial.polyfit(indices, centres, degree)
+        candidates.append(np.pad(fitted, (0, 3 - len(fitted))))
+    return [candidate for candidate in candidates if np.all(np.isfinite(candidate))]
 
 
-def _checked_boundaries(boundaries: np.ndarray, spectrum: Spectrum) -> tuple[str, np.ndarray]:
-    if (
-        boundaries.shape != (len(spectrum.counts) + 1,)
-        or not np.all(np.isfinite(boundaries))
-        or np.any(boundaries < 0)
-        or np.any(np.diff(boundaries) <= 0)
+def _retained_coefficients(spectrum: Spectrum) -> np.ndarray | None:
+    nested = spectrum.metadata.get("energy_calibration")
+    raw: object = None
+    scale = 1.0
+    if isinstance(nested, Mapping):
+        raw = nested.get("coefficients_kev")
+        reference = nested.get("fingerprint")
+        reference_binning = reference.get("binning") if isinstance(reference, Mapping) else None
+        current_binning = spectrum.metadata.get("binning")
+        if (
+            isinstance(reference_binning, int)
+            and not isinstance(reference_binning, bool)
+            and isinstance(current_binning, int)
+            and not isinstance(current_binning, bool)
+        ):
+            scale = 2.0 ** (current_binning - reference_binning)
+    if not isinstance(raw, list | tuple):
+        raw = spectrum.metadata.get("energy_calibration_coefficients_kev")
+    if not isinstance(raw, list | tuple) or not 1 <= len(raw) <= 3:
+        return None
+    try:
+        coefficients = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    coefficients = coefficients * np.power(scale, np.arange(len(coefficients)))
+    return np.pad(coefficients, (0, 3 - len(coefficients)))
+
+
+def _boundaries_for_centres(centres: np.ndarray, tolerance: float) -> np.ndarray:
+    """Return non-negative boundaries whose midpoints are the given centres.
+
+    With one boundary chosen, b[i + 1] = 2 c[i] - b[i] fixes the rest.  The
+    first one is the start edge of the quadratic through the first three
+    centres (a line through two when the third is also the last), so a
+    quadratic run of bins (a rebin before its shorter last group) gets its
+    exact edges and only the last end edge absorbs the difference.  If that
+    cannot give increasing boundaries, the boundaries fall halfway between
+    neighbouring centres, which only approximates uneven spacing.
+    """
+    if len(centres) >= 4:
+        curvature = (centres[2] - 2.0 * centres[1] + centres[0]) / 2.0
+        slope = centres[1] - centres[0] - curvature
+    else:
+        slope = centres[1] - centres[0]
+    first = centres[0] - slope / 2.0
+    signs = np.where(np.arange(len(centres) + 1) % 2 == 0, 1.0, -1.0)
+    alternating = np.concatenate(([0.0], np.cumsum(-2.0 * signs[:-1] * centres)))
+    boundaries = signs * (first + alternating)
+    if not (
+        np.all(np.isfinite(boundaries))
+        and np.all(np.diff(boundaries) > 0)
+        and _reproduces(centres, (boundaries[:-1] + boundaries[1:]) / 2.0, tolerance)
     ):
+        midpoints = (centres[:-1] + centres[1:]) / 2.0
+        boundaries = np.concatenate(
+            (
+                [centres[0] - (midpoints[0] - centres[0])],
+                midpoints,
+                [centres[-1] + (centres[-1] - midpoints[-1])],
+            )
+        )
+    if np.any(boundaries < 0) or np.any(np.diff(boundaries) <= 0):
         raise ValueError("N42 energy boundaries must be non-negative and strictly increasing")
-    return "EnergyBoundaryValues", boundaries
+    return np.asarray(boundaries, dtype=np.float64)
+
+
+def _reproduces(expected: np.ndarray, actual: np.ndarray, tolerance: float) -> bool:
+    return bool(np.all(np.isfinite(actual)) and np.max(np.abs(actual - expected)) <= tolerance)
+
+
+def _metadata_text_list(spectrum: Spectrum, name: str) -> list[str]:
+    value = spectrum.metadata.get(name)
+    if not isinstance(value, list | tuple):
+        return []
+    return [str(item) for item in value if isinstance(item, str) and item.strip()]
 
 
 def _encode_counts(counts: np.ndarray) -> tuple[np.ndarray, str]:

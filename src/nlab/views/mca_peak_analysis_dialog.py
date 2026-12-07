@@ -112,6 +112,10 @@ _REFERENCE_LINE_Z = 25.0
 _PEAK_MARKER_Z = 30.0
 _COMPTON_EDGE_Z = 28.0
 _COMPTON_COLORS = ("#9467bd", "#2ca02c", "#17becf", "#8c564b", "#e377c2", "#bcbd22")
+_KEVEE_REFERENCE_REASON = (
+    "The selected spectrum is calibrated in keVee (electron-equivalent light output); "
+    "photon reference lines in keV cannot be placed on it."
+)
 
 
 @dataclass
@@ -1083,6 +1087,8 @@ class McaPeakAnalysisDialog(QDialog):
         unavailable_tooltip = (
             "The fit ROI must overlap the selected spectrum at a non-negative energy."
             if spectrum is not None and has_usable_energy_axis(spectrum)
+            else _KEVEE_REFERENCE_REASON
+            if _kevee_axis(spectrum)
             else "A selected spectrum with a current energy calibration is required."
         )
         self.reference_roi_filter.setToolTip(
@@ -1107,6 +1113,8 @@ class McaPeakAnalysisDialog(QDialog):
             self._apply_reference_nuclide_visibility()
             if spectrum is not None and bool(spectrum.metadata.get("calibration_stale", False)):
                 reason = "The selected spectrum's calibration is stale."
+            elif _kevee_axis(spectrum):
+                reason = _KEVEE_REFERENCE_REASON
             elif spectrum is not None and has_usable_energy_axis(spectrum):
                 reason = (
                     "The fit ROI does not overlap the selected spectrum at a non-negative "
@@ -1311,13 +1319,17 @@ class McaPeakAnalysisDialog(QDialog):
         self._reference_lines = []
         self.spectrum_plot.addItem(self.fit_region)
         selected_unit = selected.axis_unit if selected is not None else "channel"
+        selected_energy_unit = selected.energy_unit if selected is not None else "keV"
         plotted = 0
         incompatible = 0
         for index, spectrum_id in enumerate(self._order):
             spectrum = self._spectra.get(spectrum_id)
             if spectrum is None or not self._visible.get(spectrum_id, True):
                 continue
-            if spectrum.axis_unit != selected_unit:
+            # On a calibrated axis keV and keVee differ even when the numbers match.
+            if spectrum.axis_unit != selected_unit or (
+                selected_unit == "keV" and spectrum.energy_unit != selected_energy_unit
+            ):
                 incompatible += 1
                 continue
             color = _COLORS[index % len(_COLORS)]
@@ -1397,6 +1409,9 @@ class McaPeakAnalysisDialog(QDialog):
             self.reference_status.setText(
                 "The selected spectrum's energy calibration is stale; reference lines are hidden."
             )
+            return
+        if _kevee_axis(spectrum):
+            self.reference_status.setText(_KEVEE_REFERENCE_REASON)
             return
         if not has_usable_energy_axis(spectrum):
             self.reference_status.setText(
@@ -1613,12 +1628,24 @@ class McaPeakAnalysisDialog(QDialog):
                 loaded += len(spectra)
             except (OSError, ValueError) as exc:
                 failures.append(f"{path.name}: {exc}")
+                continue
+            # Loaded with a caveat, for example an N42 energy correction that
+            # left the spectrum on its channel axis.
+            failures.extend(
+                f"{path.name}: {warning}"
+                for spectrum in spectra
+                for warning in _import_warnings(spectrum)
+            )
         QSettings().setValue(settings_keys.ANALYSIS_SPECTRUM_FOLDER, str(Path(paths[0]).parent))
         if self.source_list.count() and self.source_list.currentRow() < 0:
             self.source_list.setCurrentRow(0)
         if failures:
             QMessageBox.warning(self, "Spectrum Load", "\n".join(failures))
-        self.source_status.setText(f"Loaded {loaded} spectrum file(s).")
+        status = f"Loaded {loaded} spectrum file(s)."
+        current = self._current_spectrum()
+        if current is not None and _import_warnings(current):
+            status = f"{status} {self.source_status.text()}"
+        self.source_status.setText(status)
 
     def _remove_selected(self) -> None:
         spectrum_id = self._current_id()
@@ -1650,9 +1677,10 @@ class McaPeakAnalysisDialog(QDialog):
         )
         live = "; live, non-atomic snapshot" if spectrum.metadata.get("live_non_atomic") else ""
         history = f"; {len(spectrum.history)} operation(s)" if spectrum.history else ""
+        warnings = "".join(f" Import warning: {warning}" for warning in _import_warnings(spectrum))
         self.source_status.setText(
             f"{len(spectrum.counts):,} bins, axis {spectrum.axis_unit}, "
-            f"{state}{timing}{live}{history}."
+            f"{state}{timing}{live}{history}.{warnings}"
         )
 
     def _suggest_peaks(self, *_args: object) -> None:
@@ -1767,9 +1795,9 @@ class McaPeakAnalysisDialog(QDialog):
 
     def _populate_results(self, result: PeakFitResult) -> None:
         fitted = self._spectra.get(self._fit_spectrum_id or "")
+        unit = fitted.energy_unit if fitted is not None else "keV"
         energy_header = self.peak_table.horizontalHeaderItem(2)
         if energy_header is not None:
-            unit = fitted.energy_unit if fitted is not None else "keV"
             energy_header.setText(f"E\n({unit})")
             energy_header.setToolTip(
                 "Calibrated light output in keVee"
@@ -1783,7 +1811,7 @@ class McaPeakAnalysisDialog(QDialog):
                 f"{peak.center:.8g}",
                 "" if peak.energy_kev is None else f"{peak.energy_kev:.8g}",
                 (
-                    f"{peak.energy_fwhm_kev:.8g} keV"
+                    f"{peak.energy_fwhm_kev:.8g} {unit}"
                     if peak.energy_fwhm_kev is not None
                     else f"{peak.fwhm:.8g}"
                 ),
@@ -1842,6 +1870,7 @@ class McaPeakAnalysisDialog(QDialog):
         if spectrum is None:
             return
         operation = str(self.operation_combo.currentData())
+        other: Spectrum | None = None
         try:
             if operation == "scale":
                 derived = scale_spectrum(spectrum, self.operation_factor.value())
@@ -1879,8 +1908,25 @@ class McaPeakAnalysisDialog(QDialog):
             self.operation_status.setText(f"Operation failed: {exc}")
             return
         self._add_spectrum(derived)
+        note = ""
+        if (
+            other is not None
+            and derived.energy_kev is None
+            and spectrum.energy_kev is not None
+            and other.energy_kev is not None
+        ):
+            units = (
+                f" ({spectrum.energy_unit} and {other.energy_unit})"
+                if spectrum.energy_unit != other.energy_unit
+                else ""
+            )
+            note = (
+                " The result has no energy axis because the two energy "
+                f"calibrations differ{units}."
+            )
         self.operation_status.setText(
-            f"Created {derived.label}; variance and {len(derived.history)} operation(s) preserved."
+            f"Created {derived.label}; variance and {len(derived.history)} operation(s) "
+            f"preserved.{note}"
         )
 
     def _export_selected_spectrum(self) -> None:
@@ -2698,6 +2744,24 @@ class McaPeakAnalysisDialog(QDialog):
         if not self._allow_close:
             self._stop_fit_sync()
         super().closeEvent(event)
+
+
+def _kevee_axis(spectrum: Spectrum | None) -> bool:
+    """Return whether the spectrum has a current calibrated axis in keVee."""
+    return bool(
+        spectrum is not None
+        and spectrum.energy_unit == "keVee"
+        and not spectrum.metadata.get("calibration_stale", False)
+        and (spectrum.axis_unit == "keV" or spectrum.energy_kev is not None)
+    )
+
+
+def _import_warnings(spectrum: Spectrum) -> list[str]:
+    """Return import problems a file loader recorded with the spectrum."""
+    value = spectrum.metadata.get("import_warnings")
+    if not isinstance(value, list | tuple):
+        return []
+    return [str(item) for item in value if isinstance(item, str) and item.strip()]
 
 
 def _safe_stem(label: str) -> str:

@@ -207,3 +207,17 @@ def test_coordinate_interval_is_clipped_to_physical_energy_domain() -> None:
         (0.0, 300.0)
     )
     assert energy_range_for_coordinates(spectrum, 0.0, 0.25) is None
+
+
+def test_photon_reference_energies_are_not_placed_on_a_kevee_axis() -> None:
+    spectrum = Spectrum.create(
+        label="light output",
+        counts=np.ones(5),
+        source="mca",
+        metadata={"energy_unit": "keVee"},
+        energy_kev=np.asarray([0.0, 500.0, 1000.0, 1500.0, 2000.0]),
+    )
+
+    assert not has_usable_energy_axis(spectrum)
+    assert coordinate_for_energy(spectrum, 511.0) is None
+    assert energy_range_for_coordinates(spectrum, 1.0, 3.0) is None

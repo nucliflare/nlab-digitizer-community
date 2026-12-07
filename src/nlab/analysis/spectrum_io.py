@@ -148,6 +148,8 @@ def load_csv_spectrum(path: Path) -> Spectrum:
         if isinstance(saved_poisson, bool)
         else variance_index is None and (not names or names[counts_index] != "cps")
     ) and bool(np.all(counts >= 0))
+    if names and names[counts_index] == "cps":
+        metadata["counts_unit"] = "counts/s"
     raw_history = metadata.pop("history_json", ())
     history = (
         tuple(str(value) for value in raw_history)

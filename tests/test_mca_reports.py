@@ -89,6 +89,40 @@ def test_peak_fit_report_writes_pdf_and_complete_fit_tables(tmp_path: Path) -> N
     assert metadata["model"]["peak_centers"] == [140.0]
     assert metadata["display"]["y_scale"] == "log"
     assert metadata["reference_overlay"]["nuclides"] == ["Cs-137"]
+    assert "energy_kev" in peaks[0]
+    assert metadata["spectrum"]["energy_unit"] == "keV"
+
+
+def test_kevee_peak_fit_report_tables_name_light_output(tmp_path: Path) -> None:
+    source = _peak_spectrum()
+    spectrum = Spectrum.create(
+        label="light output",
+        x=source.x,
+        counts=source.counts,
+        source="mca",
+        metadata={**source.metadata, "energy_unit": "keVee"},
+        energy_kev=2.0 * source.x + 5.0,
+    )
+    spec = PeakFitSpec(
+        peak_count=1,
+        background="linear",
+        statistic="poisson",
+        fit_min=110.0,
+        fit_max=180.0,
+        peak_centers=(140.0,),
+    )
+    result = fit_spectrum_peaks(spectrum, spec)
+
+    bundle = export_peak_fit_report(
+        PeakFitReportRequest(spectrum=spectrum, spec=spec, result=result), tmp_path
+    )
+
+    with bundle.peaks_csv.open(encoding="utf-8", newline="") as stream:
+        peaks = list(csv.DictReader(stream))
+    assert float(peaks[0]["light_output_kevee"]) == pytest.approx(2.0 * 143.4 + 5.0, abs=0.3)
+    assert not any("kev" in name and "kevee" not in name for name in peaks[0])
+    metadata = json.loads(bundle.metadata_json.read_text(encoding="utf-8"))
+    assert metadata["spectrum"]["energy_unit"] == "keVee"
 
 
 @pytest.mark.parametrize(

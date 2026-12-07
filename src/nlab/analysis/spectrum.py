@@ -22,6 +22,11 @@ import numpy as np
 SpectrumAxisUnit = Literal["channel", "keV"]
 SpectrumSource = Literal["mca", "csv", "spe", "wdm", "caen_text", "root", "n42", "derived"]
 NormalizationMode = Literal["area", "maximum", "elapsed"]
+_NORMALIZED_COUNTS_UNITS: dict[str, str] = {
+    "elapsed": "counts/s",
+    "area": "fraction of total counts",
+    "maximum": "fraction of the maximum bin",
+}
 
 
 @dataclass(frozen=True)
@@ -143,6 +148,23 @@ class Spectrum:
             value = nested.get("energy_unit", value)
         return "keVee" if value == "keVee" else "keV"
 
+    @property
+    def counts_unit(self) -> str:
+        """Unit of ``counts``: ``counts`` unless a normalization divided them.
+
+        Normalization by acquisition time leaves counts/s; by area or maximum a
+        fraction. The operation history carries this through later operations
+        and native CSV round trips. A ``counts_unit`` metadata value (set for a
+        delimited-text ``cps`` column) applies when no normalization is recorded.
+        """
+        for operation in reversed(self.history):
+            name, separator, arguments = operation.partition("(")
+            if separator and name == "normalize":
+                mode = arguments.split(",", 1)[0].strip()
+                return _NORMALIZED_COUNTS_UNITS.get(mode, "normalized values")
+        value = self.metadata.get("counts_unit")
+        return value if isinstance(value, str) and value.strip() else "counts"
+
     def energy(self, coordinate: float) -> float | None:
         """Return a calibrated energy for a fitted coordinate when available."""
         if self.axis_unit == "keV":
@@ -153,9 +175,15 @@ class Spectrum:
 
 
 def spectra_compatible(left: Spectrum, right: Spectrum) -> bool:
-    """Return whether two spectra share an arithmetic-compatible coordinate grid."""
+    """Return whether two spectra share an arithmetic-compatible coordinate grid.
+
+    On a calibrated axis the unit is compared before the grid: keV photon
+    energy and keVee light output are different quantities even when their
+    numbers coincide.
+    """
     return bool(
         left.axis_unit == right.axis_unit
+        and not _calibrated_axis_units_differ(left, right)
         and left.x.shape == right.x.shape
         and np.allclose(left.x, right.x, rtol=1e-10, atol=1e-12)
     )
@@ -213,6 +241,11 @@ def combine_spectra(
     right_scale: float = 1.0,
     label: str | None = None,
 ) -> Spectrum:
+    if _calibrated_axis_units_differ(left, right):
+        raise ValueError(
+            f"spectrum arithmetic cannot combine {left.energy_unit} and "
+            f"{right.energy_unit} axes"
+        )
     if not spectra_compatible(left, right):
         raise ValueError("spectrum arithmetic requires identical coordinate grids and units")
     if not np.isfinite(right_scale):
@@ -363,8 +396,19 @@ def _derived(
     )
 
 
+def _calibrated_axis_units_differ(left: Spectrum, right: Spectrum) -> bool:
+    return (
+        left.axis_unit == "keV"
+        and right.axis_unit == "keV"
+        and left.energy_unit != right.energy_unit
+    )
+
+
 def _compatible_energy(left: Spectrum, right: Spectrum) -> np.ndarray | None:
     if left.energy_kev is None or right.energy_kev is None:
+        return None
+    # Equal numbers in keV and keVee are still different quantities.
+    if left.energy_unit != right.energy_unit:
         return None
     if not np.allclose(left.energy_kev, right.energy_kev, rtol=1e-10, atol=1e-12):
         return None

@@ -16,6 +16,7 @@ from nlab.analysis.spectrum import (
     normalize_spectrum,
     rebin_spectrum,
     scale_spectrum,
+    spectra_compatible,
     subtract_background,
 )
 from nlab.analysis.spectrum_io import (
@@ -115,6 +116,49 @@ def test_arithmetic_rejects_different_coordinate_grids() -> None:
 
     with pytest.raises(ValueError, match="identical coordinate grids"):
         combine_spectra(left, right, operation="subtract")
+
+
+def _energy_axis_spectrum(label: str, unit: str) -> Spectrum:
+    return Spectrum.create(
+        label=label,
+        x=np.asarray([100.0, 200.0, 300.0]),
+        counts=np.asarray([1.0, 2.0, 3.0]),
+        axis_unit="keV",
+        source="csv",
+        metadata={"energy_unit": unit},
+    )
+
+
+def test_calibrated_axes_compare_kev_and_kevee_before_grids() -> None:
+    kev = _energy_axis_spectrum("photon", "keV")
+    kevee = _energy_axis_spectrum("light output", "keVee")
+
+    assert spectra_compatible(kev, kev)
+    assert not spectra_compatible(kev, kevee)
+    with pytest.raises(ValueError, match="keV and keVee"):
+        combine_spectra(kev, kevee, operation="add")
+
+
+def test_channel_arithmetic_drops_an_energy_axis_with_mixed_units() -> None:
+    energy = np.asarray([10.0, 20.0, 30.0])
+    kev = Spectrum.create(
+        label="keV", counts=np.asarray([1.0, 2.0, 3.0]), source="mca", energy_kev=energy
+    )
+    kevee = Spectrum.create(
+        label="keVee",
+        counts=np.asarray([1.0, 2.0, 3.0]),
+        source="mca",
+        metadata={"energy_unit": "keVee"},
+        energy_kev=energy,
+    )
+
+    assert spectra_compatible(kev, kevee)
+    added = combine_spectra(kevee, kev, operation="add")
+
+    np.testing.assert_allclose(added.counts, [2.0, 4.0, 6.0])
+    assert added.energy_kev is None
+    same = combine_spectra(kevee, kevee, operation="add")
+    assert same.energy_kev is not None and same.energy_unit == "keVee"
 
 
 def test_native_csv_round_trip_preserves_energy_counts_and_variance(tmp_path: Path) -> None:

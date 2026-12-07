@@ -79,6 +79,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     their paths, rather than rebuilding it from controls changed since.
   - A blocked Start no longer relabels the previous measurement's matrix or
     its session file.
+- **N42 export refuses spectra that are no longer counts** — a normalized
+  spectrum (counts/s, a fraction of the total or of the maximum bin, or a CSV
+  `cps` column) was written to N42 `ChannelData` as raw counts. After import,
+  100 counts in 10 s came back as 10 counts with variance 10 and no history.
+  The export now stops with an explanation; CSV keeps normalized values,
+  variances and the operation history.
+- **keV and keVee spectra are no longer combined or overlaid** — on a
+  calibrated axis the Workbench compared only the numeric grids.
+  - Units are now compared first, and arithmetic between keV and keVee axes
+    is refused.
+  - Overlays on a different unit are skipped, with a note in the status line.
+  - Adding channel spectra with keV and keVee calibrations keeps no energy
+    axis and says why.
+- **keVee is kept on every path**:
+  - N42 import restores the keVee annotation instead of showing keV.
+  - Photon reference lines (e.g. Na-22) are no longer drawn on a keVee axis.
+  - The results table shows FWHM in the spectrum's unit.
+  - The N42 fit export labels its peak fields with that unit and a remark.
+  - The fit and report CSV columns for keVee are `light_output_kevee` and
+    `light_output_fwhm_kevee`, and the report JSON records the energy unit.
+- **N42 export keeps bin centres after a rebin** — boundaries were rebuilt as
+  midpoints between centres. That moved the middle of an incomplete last group
+  (15 → 14.75 keV in the reported case) and shifted centres of quadratic
+  calibrations. The export now reproduces the displayed bin centres exactly,
+  as coefficients when they follow a quadratic and as boundaries otherwise.
+- **N42 energy corrections are no longer ignored silently** — files with
+  non-zero `EnergyDeviationValues` showed the uncorrected energy axis, so two
+  files differing only by a +5 keV correction looked the same. Re-export also
+  dropped the correction.
+  - Such files now open on their channel axis with a load warning; the raw
+    correction values are kept in the metadata.
+  - Re-exporting them to N42 is refused.
+- **N42 channel energies follow ANSI/IEEE N42.42** — a coefficient
+  calibration and the equivalent boundary list now give the same axis.
+  - The coefficient axis used to sit half a channel low: up to 7.72 keV in
+    NIST's Annex B example.
+  - N42 files written by nlab 0.9.9 and earlier are recognised and read as
+    before.
+  - Exports now carry a channel-convention remark. N42 files exported by this
+    version open half a channel low in nlab 0.9.9 and earlier.
 
 ## [0.9.9] — 2026-11-27
 

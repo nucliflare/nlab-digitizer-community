@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -26,6 +27,7 @@ from nlab.ui.ui_main_window import Ui_MainWindow
 from nlab.views.energy_calibration_dialog import EnergyCalibrationDialog
 from nlab.views.mca_peak_analysis_dialog import McaPeakAnalysisDialog
 from nlab.views.plot_viewbox import ModifierZoomViewBox
+from tests.test_n42 import _DEVIATION, _single_spectrum_document
 
 if TYPE_CHECKING:
     from nlab.analysis.compton_edge import ComptonEdgeFitSpec
@@ -690,6 +692,155 @@ def test_kevee_calibration_labels_spectrum_axes(qtbot: QtBot) -> None:
     assert spectrum is not None and spectrum.energy_unit == "keVee"
     assert dialog.energy_axis.labelText == "Light output"
     assert dialog.energy_axis.labelUnits == "keVee"
+    dialog.close_without_prompt()
+
+
+def _kevee_controller() -> _FakeMcaController:
+    points = (
+        CalibrationPoint(channel=0.0, energy_kev=0.0, source="compton-edge fit"),
+        CalibrationPoint(channel=399.0, energy_kev=2000.0, source="compton-edge fit"),
+    )
+    calibration = fit_energy_calibration(points, energy_unit="keVee")
+    return _FakeMcaController(0, _photopeak(), energy_calibration=calibration)
+
+
+def test_kevee_axis_hides_photon_reference_lines(qtbot: QtBot) -> None:
+    dialog = McaPeakAnalysisDialog(_controllers(_kevee_controller()))
+    qtbot.addWidget(dialog)
+    na22 = next(
+        dialog.reference_nuclide_list.item(row)
+        for row in range(dialog.reference_nuclide_list.count())
+        if dialog.reference_nuclide_list.item(row).data(Qt.ItemDataRole.UserRole) == "Na-22"
+    )
+
+    na22.setCheckState(Qt.CheckState.Checked)
+
+    assert dialog._reference_lines == []
+    assert dialog.reference_table.rowCount() == 0
+    assert "keVee" in dialog.reference_status.text()
+    assert not dialog.reference_roi_filter.isEnabled()
+    assert "keVee" in dialog.reference_filter_status.text()
+    dialog.close_without_prompt()
+
+
+def test_kevee_fit_results_label_fwhm_in_kevee(qtbot: QtBot) -> None:
+    from nlab.analysis.peak_fitting import PeakFitSpec, fit_spectrum_peaks
+
+    dialog = McaPeakAnalysisDialog(_controllers(_kevee_controller()))
+    qtbot.addWidget(dialog)
+    spectrum = dialog._current_spectrum()
+    assert spectrum is not None
+    result = fit_spectrum_peaks(
+        spectrum, PeakFitSpec(fit_min=130, fit_max=230, peak_centers=(180,))
+    )
+    dialog._fit_spectrum_id = spectrum.spectrum_id
+
+    dialog._populate_results(result)
+
+    assert dialog.peak_table.horizontalHeaderItem(2).text() == "E\n(keVee)"
+    fwhm = dialog.peak_table.item(0, 3).text()
+    assert fwhm.endswith(" keVee")
+    dialog.close_without_prompt()
+
+
+def test_energy_axis_overlay_skips_spectra_in_another_energy_unit(qtbot: QtBot) -> None:
+    dialog = McaPeakAnalysisDialog([])
+    qtbot.addWidget(dialog)
+    x = np.asarray([100.0, 200.0, 300.0])
+    kev = Spectrum.create(
+        label="keV", x=x, counts=np.ones(3), axis_unit="keV", source="csv"
+    )
+    kevee = Spectrum.create(
+        label="keVee",
+        x=x,
+        counts=np.ones(3),
+        axis_unit="keV",
+        source="csv",
+        metadata={"energy_unit": "keVee"},
+    )
+    dialog.add_spectra([kevee, kev])
+
+    assert dialog._current_spectrum() is kev
+    assert dialog.workbench_status.text() == (
+        "Displayed 1 spectrum/spectra; 1 visible spectrum/spectra use another axis."
+    )
+    dialog.operation_combo.setCurrentIndex(dialog.operation_combo.findData("add"))
+    dialog.other_spectrum_combo.setCurrentIndex(
+        dialog.other_spectrum_combo.findData(kevee.spectrum_id)
+    )
+    dialog._apply_operation()
+    assert "keV and keVee" in dialog.operation_status.text()
+    dialog.close_without_prompt()
+
+
+def test_channel_sum_of_kev_and_kevee_spectra_says_why_energy_is_dropped(
+    qtbot: QtBot,
+) -> None:
+    kev_controller = _FakeMcaController(
+        1,
+        _photopeak(),
+        energy_calibration=fit_energy_calibration(
+            (CalibrationPoint(0.0, 0.0), CalibrationPoint(399.0, 2000.0))
+        ),
+    )
+    dialog = McaPeakAnalysisDialog(_controllers(_kevee_controller(), kev_controller))
+    qtbot.addWidget(dialog)
+    first, second = (dialog._spectra[spectrum_id] for spectrum_id in dialog._order)
+    assert {first.energy_unit, second.energy_unit} == {"keV", "keVee"}
+    dialog.operation_combo.setCurrentIndex(dialog.operation_combo.findData("add"))
+
+    dialog._apply_operation()
+
+    derived = dialog._current_spectrum()
+    assert derived is not None and derived.source == "derived"
+    assert derived.energy_kev is None
+    assert "no energy axis" in dialog.operation_status.text()
+    assert "(keVee and keV)" in dialog.operation_status.text()
+    dialog.close_without_prompt()
+
+
+def test_spectrum_load_shows_n42_import_warnings(
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "corrected.n42"
+    path.write_text(
+        _single_spectrum_document(_DEVIATION.format(deviation="5 5 5"), "1 2 3 4"),
+        encoding="utf-8",
+    )
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        peak_analysis_dialog_module,
+        "QSettings",
+        lambda: SimpleNamespace(
+            contains=lambda _key: False,
+            value=lambda _key, default=None: default,
+            setValue=lambda _key, _value: None,
+        ),
+    )
+    monkeypatch.setattr(
+        peak_analysis_dialog_module.QFileDialog,
+        "getOpenFileNames",
+        lambda *_args: ([str(path)], ""),
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda _parent, title, message: warnings.append((title, message)),
+    )
+    dialog = McaPeakAnalysisDialog([])
+    qtbot.addWidget(dialog)
+
+    dialog._load_files()
+
+    spectrum = dialog._current_spectrum()
+    assert spectrum is not None and spectrum.energy_kev is None
+    assert len(warnings) == 1
+    title, message = warnings[0]
+    assert title == "Spectrum Load"
+    assert "corrected.n42" in message and "EnergyDeviationValues" in message
+    assert "EnergyDeviationValues" in dialog.source_status.text()
     dialog.close_without_prompt()
 
 
