@@ -88,6 +88,9 @@ def collect_device_information(
                 "qualified_record_schema", "Unknown (raw only)"))),
             ("Selection / qualification", str(producer_identity.get(
                 "decoder_selection", _UNKNOWN))),
+            ("Declared record schema (driver)", "{} ({})".format(
+                producer_identity.get("record_schema", "unknown"),
+                producer_identity.get("record_schema_source", "unknown"))),
             ("Decoder image identity", str(producer_identity.get("firmware_id", _UNKNOWN))),
         )))
     if configured_image:

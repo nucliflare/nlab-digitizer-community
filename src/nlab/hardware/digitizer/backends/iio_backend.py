@@ -125,6 +125,14 @@ _SYNC_TRIGGER_DEVICE_NAME = "vdpp_sync_trigger"
 # unknown later tags stay unrecognised, as in the driver's own policy.
 _DEFAULT_DECODER_PULSE_SW_VERSIONS = (103023, 103024, 103025)
 
+# vdpp_lm_frame record_schema / record_schema_source (PetaLinux 35bccb9,
+# mca-record-schema.md): an optional DT deployment declaration, "unknown" when
+# absent or on older drivers. The origin is deployment metadata, never
+# hardware attestation. Only identifiers this application can decode select
+# a decoder; any other declared identifier means raw capture only.
+_LM_UNKNOWN_RECORD_SCHEMA = "unknown"
+_SUPPORTED_RECORD_SCHEMAS = (VDPP_ZC_CALC_SCHEMA,)
+
 _LM_FRAME_RECORDS = 1024
 _LM_RECORD_BYTES = 16
 _LM_FRAME_BYTES = _LM_FRAME_RECORDS * _LM_RECORD_BYTES
@@ -1455,6 +1463,14 @@ class IIODigitizerBackend(DigitizerBackend):
         device = getattr(self, "_lm_status_device", None) or self._require_lm_frame()
         with self._mca_dma_control_lock:
             return str(device.attrs[name].value)
+
+    def _lm_optional_status_attr(self, name: str) -> str:
+        """An optional vdpp_lm_frame attribute; older drivers report unknown."""
+        device = getattr(self, "_lm_status_device", None) or self._require_lm_frame()
+        with self._mca_dma_control_lock:
+            attr = device.attrs.get(name)
+            value = str(attr.value).strip() if attr is not None else ""
+        return value or _LM_UNKNOWN_RECORD_SCHEMA
 
     def _mca_dma_pp_attr_get(self, name: str) -> str:
         with self._mca_dma_control_lock:
@@ -3352,6 +3368,13 @@ class IIODigitizerBackend(DigitizerBackend):
         source-derived interpretation from physical qualification of an image.
         Missing image identity is recorded as unknown, never invented or required
         merely to connect. An optional deployment profile overrides the default.
+
+        The driver's ``record_schema``/``record_schema_source`` declaration is
+        always recorded (``unknown`` on older drivers). A declared identifier
+        takes precedence: a supported one selects its decoder, any other one
+        permits raw capture only.
+        While the declaration is ``unknown`` (every current image) the profile
+        or application default below still applies, recorded as unverified.
         """
         with self._mca_dma_control_lock:
             pp = self._require_mca_dma_pp()
@@ -3361,9 +3384,25 @@ class IIODigitizerBackend(DigitizerBackend):
                 "ip_version": int(self._lm_status_attr_get("ip_version")),
                 "parameter_abi_version": int(pp.attrs["parameter_abi_version"].value),
                 "parameter_units": str(pp.attrs["parameter_units"].value).strip(),
+                "record_schema": self._lm_optional_status_attr("record_schema"),
+                "record_schema_source": self._lm_optional_status_attr("record_schema_source"),
             }
         profile = getattr(self, "_acquisition_profile", None)
-        if profile is not None:
+        declared = str(identity["record_schema"])
+        if declared != _LM_UNKNOWN_RECORD_SCHEMA:
+            source = identity["record_schema_source"]
+            identity["firmware_id"] = profile.firmware_id if profile is not None else "unknown"
+            if declared not in _SUPPORTED_RECORD_SCHEMAS:
+                identity["decoder_selection"] = (
+                    f"declared record schema {declared!r} ({source}) is not supported "
+                    "by this application; raw capture only"
+                )
+            else:
+                identity["qualified_record_schema"] = declared
+                identity["decoder_selection"] = (
+                    f"deployment declaration ({source}); physical qualification unverified"
+                )
+        elif profile is not None:
             identity["firmware_id"] = profile.firmware_id
             if profile.record_schema:
                 # Retain the public selector key; this is source-derived
@@ -3386,7 +3425,8 @@ class IIODigitizerBackend(DigitizerBackend):
             identity["qualified_record_schema"] = VDPP_ZC_CALC_SCHEMA
             identity["firmware_id"] = "unknown"
             identity["decoder_selection"] = (
-                "application default; source-derived; deployment unverified"
+                "application default (no record_schema declaration); "
+                "source-derived; deployment unverified"
             )
         identity["energy_field"] = "selected estimator; not universally trapezoid energy"
         return identity

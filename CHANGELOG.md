@@ -42,6 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Settings apply the compensation law before the setpoint.
 - **Power Supply temperature labels** name their sensors: MCP3564 die, Probe
   and ADS5407 (raw). A missing probe sensor shows a dash instead of "nan".
+- **List-mode record-schema declaration** (PetaLinux `35bccb9`) — nlab reads
+  the driver's `record_schema` and `record_schema_source`, saves them with
+  every capture's producer identity and shows them in Device information.
+  - A declared schema that nlab decodes selects its decoder.
+  - Any other declared identifier allows raw binary capture only.
+  - While the declaration is `unknown`, as on every current image, the
+    existing default decoder for HW101/SW103023–25 stays selected and is
+    labelled unverified.
 
 ### Fixed
 

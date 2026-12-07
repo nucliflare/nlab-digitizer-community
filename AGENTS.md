@@ -116,6 +116,10 @@ Additional rules:
 - Current MCA list mode transports one unchanged 16 KiB frame containing 1024 opaque
   16-byte records. Keep the IIO record layout distinct from the same-sized legacy NDMA
   v1 event record and preserve the NDMA version distinction.
+- Save the driver's `record_schema`/`record_schema_source` with every capture. A
+  declared identifier selects a decoder only if nlab supports it, otherwise raw
+  capture only; `unknown` keeps the version-based default, labelled unverified.
+  Never infer a schema from IP or pulse versions beyond that existing default.
 
 ## HV control
 

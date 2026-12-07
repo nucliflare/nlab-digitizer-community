@@ -263,6 +263,44 @@ def test_standard_decoder_needs_no_manual_metadata_and_records_unknown_image(bac
     assert "unverified" in identity["decoder_selection"]
 
 
+def test_driver_record_schema_declaration_is_recorded_and_selects_only_known_decoders(
+    backend,
+):
+    # Drivers before PetaLinux 35bccb9 have no declaration attributes.
+    identity = backend.mca_producer_identity()
+    assert (identity["record_schema"], identity["record_schema_source"]) == ("unknown", "unknown")
+    assert identity["qualified_record_schema"] == VDPP_ZC_CALC_SCHEMA
+
+    # Current images expose the attributes but declare nothing: the
+    # application default stays selected and is labelled unverified.
+    attrs = backend._lm_frame.attrs
+    attrs["record_schema"] = SimpleNamespace(value="unknown\n")
+    attrs["record_schema_source"] = SimpleNamespace(value="unknown\n")
+    identity = backend.mca_producer_identity()
+    assert identity["qualified_record_schema"] == VDPP_ZC_CALC_SCHEMA
+    assert "application default" in identity["decoder_selection"]
+
+    # A supported declaration selects its decoder, even for a pulse tag the
+    # application default does not cover.
+    backend._pp.attrs["sw_version"].value = "103026"
+    attrs["record_schema"].value = VDPP_ZC_CALC_SCHEMA
+    attrs["record_schema_source"].value = "device-tree"
+    identity = backend.mca_producer_identity()
+    assert identity["qualified_record_schema"] == VDPP_ZC_CALC_SCHEMA
+    assert identity["record_schema_source"] == "device-tree"
+    assert "deployment declaration (device-tree)" in identity["decoder_selection"]
+    assert "unverified" in identity["decoder_selection"]
+
+    # A declaration this application cannot decode means raw capture only,
+    # even where the version-based default would have matched.
+    backend._pp.attrs["sw_version"].value = "103025"
+    attrs["record_schema"].value = "vdpp-zc-calc-q2.14-v2"
+    identity = backend.mca_producer_identity()
+    assert "qualified_record_schema" not in identity
+    assert "not supported" in identity["decoder_selection"]
+    assert IIOMcaDmaStreamer(backend, channel=0).qualified_record_schema() is None
+
+
 @pytest.mark.parametrize("values", [
     {"record_schema": VDPP_ZC_CALC_SCHEMA}, {"dac_output": True}, {"dac_output": 2},
     {"record_schema": "guessed-schema", "firmware_id": "image"},

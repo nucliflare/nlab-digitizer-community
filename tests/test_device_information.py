@@ -100,6 +100,7 @@ def test_snapshot_includes_selected_decoder_and_its_actual_qualification():
     assert decoder["Decoder"] == "vdpp-zc-calc-q2.14-v1"
     assert decoder["Selection / qualification"] == "application default; unverified"
     assert decoder["Decoder image identity"] == "unknown"
+    assert decoder["Declared record schema (driver)"] == "unknown (unknown)"
 
 
 def test_about_getters_never_touch_iio_contexts_or_active_readers():
