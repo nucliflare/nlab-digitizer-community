@@ -503,13 +503,13 @@ class PSUController(QWidget):
                 None if readback is None or readback.sipm_voltage is None
                 else float(readback.sipm_voltage)
             ),
-            temperature_analog_c=(
+            mcp3564_temperature_c=(
                 None if readback is None else float(readback.temp_analog)
             ),
             temperature_digital_c=(
                 None if readback is None else float(readback.temp_digital)
             ),
-            adc_temperature_c=(
+            ads5407_temperature_raw=(
                 None if readback is None else float(readback.ads_temp)
             ),
         )

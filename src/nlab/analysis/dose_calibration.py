@@ -29,9 +29,12 @@ class PsuDoseCalibrationSnapshot:
     hv_readback_v: float | None
     sipm_setpoint_v: float | None
     sipm_readback_v: float | None
-    temperature_analog_c: float | None
+    # MCP3564 die temperature: the HV ADC itself, not the detector.
+    mcp3564_temperature_c: float | None
+    # The channel's probe TMP117 (cha_temp/chb_temp); NaN-free or None.
     temperature_digital_c: float | None
-    adc_temperature_c: float | None
+    # ADS5407 register code: TI publishes no conversion to degrees Celsius.
+    ads5407_temperature_raw: float | None
 
 
 @dataclass(frozen=True)

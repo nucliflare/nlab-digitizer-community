@@ -96,7 +96,10 @@ def test_controller_snapshots_expose_cached_calibration_inputs() -> None:
     psu_snapshot = PSUController.dose_calibration_snapshot(psu)
     assert psu_snapshot.hv_setpoint_v == pytest.approx(500.0)
     assert psu_snapshot.hv_readback_v == pytest.approx(498.0)
-    assert psu_snapshot.adc_temperature_c == pytest.approx(68.0)
+    # The ADS5407 code has no published conversion: it stays raw, not degrees C.
+    assert psu_snapshot.ads5407_temperature_raw == pytest.approx(68.0)
+    assert psu_snapshot.mcp3564_temperature_c == pytest.approx(24.0)
+    assert not hasattr(psu_snapshot, "adc_temperature_c")
 
     accumulator = PsdAccumulator(energy_bins=4, ratio_bins=4, ratio_range=(0.0, 1.0))
     accumulator.matrix[:] = np.array(
@@ -148,9 +151,9 @@ class _PsuSource:
             hv_readback_v=498.5,
             sipm_setpoint_v=None,
             sipm_readback_v=None,
-            temperature_analog_c=24.5,
+            mcp3564_temperature_c=24.5,
             temperature_digital_c=25.0,
-            adc_temperature_c=68.0,
+            ads5407_temperature_raw=68.0,
         )
 
 
@@ -251,6 +254,11 @@ def test_dialog_records_committed_dose_and_selected_live_data(
     assert int(rows[0]["mca_differential_roi_counts"]) == 6
     assert float(rows[0]["hv_readback_v"]) == pytest.approx(498.5)
     assert float(rows[0]["digitizer_fpga_temperature_c"]) == pytest.approx(68.9)
+    # Raw ADS5407 codes never appear under a degrees-Celsius column.
+    assert "adc_temperature_c" not in rows[0]
+    assert float(rows[0]["ads5407_temperature_raw"]) == pytest.approx(71.0)
+    assert float(rows[0]["mcp3564_temperature_c"]) == pytest.approx(24.5)
+    assert float(rows[0]["detector_temperature_digital_c"]) == pytest.approx(25.0)
     assert int(rows[0]["psd_below_cut_total_counts"]) == 900
     assert int(rows[0]["psd_above_cut_roi_counts"]) == 50
 

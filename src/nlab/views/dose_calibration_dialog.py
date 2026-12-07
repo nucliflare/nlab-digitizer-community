@@ -85,9 +85,8 @@ _PSU_FIELDS = (
     "sipm_readback_v",
 )
 _TEMPERATURE_FIELDS = (
-    "detector_temperature_analog_c",
+    "mcp3564_temperature_c",
     "detector_temperature_digital_c",
-    "adc_temperature_c",
     "digitizer_hat_temperature_c",
     "digitizer_fpga_temperature_c",
     "ads5407_temperature_raw",
@@ -143,18 +142,17 @@ _PLOT_SERIES = (
     _PlotSeries("sipm_setpoint_v", "SiPM setpoint", "SiPM voltage", "V"),
     _PlotSeries("sipm_readback_v", "SiPM readback", "SiPM voltage", "V"),
     _PlotSeries(
-        "detector_temperature_analog_c",
-        "Detector temperature (analogue)",
+        "mcp3564_temperature_c",
+        "HV ADC (MCP3564) die temperature",
         "Temperature",
         "\N{DEGREE SIGN}C",
     ),
     _PlotSeries(
         "detector_temperature_digital_c",
-        "Detector temperature (digital)",
+        "Detector probe temperature (TMP117)",
         "Temperature",
         "\N{DEGREE SIGN}C",
     ),
-    _PlotSeries("adc_temperature_c", "ADC temperature", "Temperature", "\N{DEGREE SIGN}C"),
     _PlotSeries(
         "digitizer_hat_temperature_c",
         "Digitizer HAT temperature",
@@ -699,21 +697,23 @@ class DoseCalibrationDialog(QDialog):
         )
         row.update(
             {
-                "detector_temperature_analog_c": self._value(
-                    None if psu is None else psu.temperature_analog_c
+                "mcp3564_temperature_c": self._value(
+                    None if psu is None else psu.mcp3564_temperature_c
                 ),
                 "detector_temperature_digital_c": self._value(
                     None if psu is None else psu.temperature_digital_c
                 ),
-                "adc_temperature_c": self._value(None if psu is None else psu.adc_temperature_c),
                 "digitizer_hat_temperature_c": self._value(
                     None if board is None else board.hat_temperature_c
                 ),
                 "digitizer_fpga_temperature_c": self._value(
                     None if board is None else board.fpga_temperature_c
                 ),
+                # One ADS5407 per board: the board readback, else the PSU's.
                 "ads5407_temperature_raw": self._value(
-                    None if board is None else board.ads5407_temperature_raw
+                    board.ads5407_temperature_raw
+                    if board is not None and board.ads5407_temperature_raw is not None
+                    else None if psu is None else psu.ads5407_temperature_raw
                 ),
             }
         )

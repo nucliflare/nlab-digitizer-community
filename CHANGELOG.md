@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Dose calibration log no longer labels raw sensor codes as °C** — the
+  `adc_temperature_c` column held the ADS5407 register code, for which TI
+  publishes no conversion, under a °C heading.
+  - The column is removed; the code is logged as `ads5407_temperature_raw`
+    from the board readback, or from the Power Supply panel when the board
+    readback is missing.
+  - `detector_temperature_analog_c`, which was the MCP3564 die temperature,
+    is now `mcp3564_temperature_c`.
+
 ## [0.9.9] — 2026-11-27
 
 List mode and coincidence on .128 (SW103025) no longer end with a false
