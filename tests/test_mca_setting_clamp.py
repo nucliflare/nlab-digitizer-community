@@ -77,7 +77,7 @@ def controller(qtbot: QtBot, monkeypatch: pytest.MonkeyPatch):
             "set_frame_samples",
             MCAParam.FRAME_SAMPLES,
             -20,
-            8,
+            32,  # 16-sample driver floor (PetaLinux a866a13).
         ),
         (
             "spinFrameSamples",

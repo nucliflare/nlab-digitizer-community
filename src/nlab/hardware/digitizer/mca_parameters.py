@@ -38,6 +38,12 @@ from dataclasses import dataclass
 
 PARAMETER_ABI_VERSION = 2
 PARAMETER_UNITS = "adc_samples"
+# vdpp-pulse-processor.c PP_FRAME_SAMPLES_MIN (PetaLinux a866a13): a frame
+# store below 16 ADC samples (32 ns) returns ERANGE, and START or list-mode
+# arming refuses the inactive reset readback of 4. The reference preflight
+# applies this floor to older ABI2 drivers too; drivers report it as
+# read-only frame_samples_min, and a stricter reported floor is honoured.
+FRAME_SAMPLES_MIN = 16
 PARAMETERS: dict[str, tuple[int, int, int]] = {
     "external_trigger_enable": (0, 1, 1),
     "measurement_time_raw": (0, 4294967295, 1),
@@ -48,7 +54,7 @@ PARAMETERS: dict[str, tuple[int, int, int]] = {
     "pileup_window_raw": (0, 255, 1),
     "energy_bin": (0, 9, 1),
     "pretrigger_samples": (0, 2044, 4),
-    "frame_samples": (4, 4096, 4),
+    "frame_samples": (FRAME_SAMPLES_MIN, 4096, 4),
     "cfd_enable": (0, 1, 1),
     "cfd_factor_raw": (0, 32767, 1),
     "cfd_delay_samples": (5, 132, 1),
@@ -146,6 +152,28 @@ def contract_pileup_limits(contract: Mapping[str, object]) -> PileupLimits:
             "pileup_nonfinal_beats_max", LEGACY_PILEUP_LIMITS.nonfinal_beats_max
         ),
     )
+
+
+def contract_frame_samples_min(contract: Mapping[str, object]) -> int:
+    """Frame floor a backend's parameter contract reports, never below 16."""
+    value = contract.get("frame_samples_min", FRAME_SAMPLES_MIN)
+    field_max = PARAMETERS["frame_samples"][1]
+    if type(value) is not int or not 0 < value <= field_max:
+        raise ValueError(
+            f"MCA frame_samples_min must be a positive integer up to {field_max}; "
+            f"got {value!r}"
+        )
+    return max(value, FRAME_SAMPLES_MIN)
+
+
+def validate_frame_floor(frame_samples: int, frame_samples_min: int) -> None:
+    """Refuse a window shorter than the driver's floor before any write."""
+    if frame_samples < frame_samples_min:
+        raise ValueError(
+            f"MCA window {2 * frame_samples} ns ({frame_samples} samples) is shorter "
+            f"than this driver's minimum of {2 * frame_samples_min} ns "
+            f"({frame_samples_min} samples, frame_samples_min)."
+        )
 
 
 def validate_parameters(

@@ -31,8 +31,8 @@ def test_mapping_uses_baseline_end_to_green_gap_and_upward_steps() -> None:
     assert proposal.boundaries_ns == (25.5, 49.5, 121.5)
     assert source == WaveformGateSource(7, 10, 19, 47, 2.5)  # No mutation of offline gates.
     # Exact decimal steps must not acquire a spurious extra step from floating arithmetic.
-    assert WaveformGateSource(0, 0, 20, 40, .1).propose(False).timing == McaGateTiming(
-        0, 8, 8, False,
+    assert WaveformGateSource(0, 0, 20, 400, .1).propose(False).timing == McaGateTiming(
+        0, 40, 8, False,
     )
     assert WaveformGateSource(0, 0, 1, 2, 2.000001).propose(True).timing.cc_time_ns == 8
 
@@ -53,7 +53,10 @@ def test_driver_range_boundaries_are_not_double_converted() -> None:
     assert WaveformGateSource(0, 2044, 3044, 6140, 2).propose(True).timing == McaGateTiming(
         4088, 8192, 2000, True,
     )
-    assert WaveformGateSource(0, 0, 1, 1, 2).propose(False).timing == McaGateTiming(0, 8, 8, False)
+    # The window rounds up to the driver's 32 ns (16-sample) floor, PetaLinux a866a13.
+    assert WaveformGateSource(0, 0, 1, 1, 2).propose(False).timing == McaGateTiming(
+        0, 32, 8, False,
+    )
     # CC_TIME's driver maximum is 65534 ns, but a transferable short gate must fit in the window.
     McaGateTiming(0, 8192, 8192, True).validate()
 
@@ -67,7 +70,7 @@ def test_driver_range_boundaries_are_not_double_converted() -> None:
     WaveformGateSource(0, 2048, 2049, 5000, 2),  # Pretrigger exceeds driver range.
     WaveformGateSource(0, 0, 1, 4097, 2),
     WaveformGateSource(0, 0, 2, 1, 2),
-    WaveformGateSource(0, 2, 3, 4, 2),  # Pretrigger is not shorter than the window.
+    WaveformGateSource(0, 16, 17, 18, 2),  # Pretrigger is not shorter than the window.
 ])
 def test_invalid_mapping_is_rejected_without_clipping(source: WaveformGateSource) -> None:
     with pytest.raises(ValueError):
@@ -105,7 +108,7 @@ def test_idle_batch_writes_physical_ns_only_and_never_starts_acquisition() -> No
     backend.set_global_enable.assert_not_called()
 
 
-@pytest.mark.parametrize("timing", [McaGateTiming(0, 8, 8, False),
+@pytest.mark.parametrize("timing", [McaGateTiming(0, 32, 8, False),
                                    McaGateTiming(4088, 8192, 8192, True)])
 def test_idle_batch_accepts_driver_boundaries_unchanged(timing: McaGateTiming) -> None:
     backend = _backend()

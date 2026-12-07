@@ -12,7 +12,9 @@ from .backends.base import MCABackend
 from .current_monitor import CurrentMonitorClient
 from .mca_parameters import (
     DEFAULT_PARAMETERS,
+    FRAME_SAMPLES_MIN,
     PileupLimits,
+    contract_frame_samples_min,
     contract_pileup_limits,
     validate_parameters,
 )
@@ -77,7 +79,8 @@ MCA_PARAMETER_SPECS: dict[MCAParam, ParameterSpec] = {
     MCAParam.PULSE_POLARITY: ListSpec(items=(0, 1), default=0),
     MCAParam.BASELINE_WINDOW: ListSpec(items=(0, 1, 2, 3, 4, 5, 6), default=3),
     MCAParam.PRETRIGGER_SAMPLES: RangeSpec(0, 2044, 4, 12),
-    MCAParam.FRAME_SAMPLES: RangeSpec(4, 4096, 4, 128),
+    # Driver floor since PetaLinux a866a13; see FRAME_SAMPLES_MIN.
+    MCAParam.FRAME_SAMPLES: RangeSpec(FRAME_SAMPLES_MIN, 4096, 4, 128),
     MCAParam.ENERGY_BIN: ListSpec(items=(0, 1, 2, 3, 4, 5, 6, 7, 8, 9), default=0),
     MCAParam.PILEUP_WINDOW: RangeSpec(min_val=0, max_val=255, step=1, default=0),
     MCAParam.TIME_LIMIT: RangeSpec(min_val=0, max_val=576460752, step=1, default=0),
@@ -663,6 +666,10 @@ class MultiChannelAnalyzer:
     def parameter_contract(self) -> dict[str, object]:
         reader = getattr(self._b, "mca_parameter_contract", None)
         return reader() if reader is not None else {}
+
+    def frame_samples_min(self) -> int:
+        """The driver's frame floor in ADC samples (16 if unreported)."""
+        return contract_frame_samples_min(self.parameter_contract())
 
     def pileup_limits(self) -> PileupLimits:
         """Pile-up limits of the connected driver (255 and 255 if unreported)."""

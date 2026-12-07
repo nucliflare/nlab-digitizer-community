@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **MCA Window length starts at 32 ns** — drivers since PetaLinux `a866a13`
+  refuse a window shorter than 16 samples (32 ns) with ERANGE, and START
+  refuses the inactive 8 ns window a board reads back after a restart.
+  - The minimum is 32 ns; a driver reporting a higher `frame_samples_min`
+    raises it.
+  - A shorter setting or saved configuration is refused before anything is
+    written, never lengthened. The waveform gate transfer proposes 32 ns for a
+    shorter window, next to the requested value.
+
 ### Fixed
 
 - **List mode runs on firmware with list-mode IP 122** — PetaLinux `f84848c`

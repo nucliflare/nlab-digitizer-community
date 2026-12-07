@@ -366,10 +366,17 @@ unsupported settings should not be interpreted as active hardware behavior.
 ## MCA — debug window and pretrigger offset {#mca-window}
 
 MCA timing editors and sliders use **nanoseconds**. **Window length** is
-8..8192 ns and **Pretrigger offset** is 0..4088 ns, both in 8 ns steps.
+32..8192 ns and **Pretrigger offset** is 0..4088 ns, both in 8 ns steps.
 The GUI converts these durations to native 2 ns ADC samples at the API
 boundary. Saved hardware settings retain the ABI2 `adc_samples` contract.
 The debug plot uses physical time and one displayed point per 8 ns.
+
+The 32 ns (16-sample) minimum is the driver's operational floor, which it
+reports as `frame_samples_min`; a driver reporting a higher floor raises the
+minimum. A setting or saved configuration with a shorter window is refused
+before anything is written, not shortened or lengthened. After a board restart
+the driver reads back an inactive 8 ns window that cannot start a measurement;
+connecting writes the 256 ns default.
 
 The green line shows the configured offset. Different filter/logic paths can
 have different latency; it does not prove the analogue threshold-crossing time.
@@ -861,8 +868,9 @@ register counts.
 The proposed mapping is pretrigger = integration start minus baseline end;
 window length = long-gate end minus integration start; charge-comparison time =
 short-gate end minus integration start. All three round upward to the supported
-step (currently 2 ns). Out-of-range values and invalid baseline/gate ordering
-are rejected. Inspect current/requested/rounded values and
+step (currently 2 ns). A window shorter than the driver's 32 ns minimum is
+proposed at 32 ns, shown next to the requested value. Out-of-range values and
+invalid baseline/gate ordering are rejected. Inspect current/requested/rounded values and
 the dashed green/yellow/red candidate boundaries on the waveform. The underlying
 offline gates and analysis are unchanged. The preview anchors at baseline end,
 then adds the rounded pretrigger gap to place the candidate green boundary;

@@ -26,9 +26,12 @@ from ..dma import ScopeDmaGeometry
 from ..iio_listmode import IIO_LM_EVENT_DTYPE, VDPP_ZC_CALC_SCHEMA
 from ..iio_scope_stream import IiodScopeStream
 from ..mca_parameters import (
+    FRAME_SAMPLES_MIN,
     LEGACY_PILEUP_LIMITS,
     PARAMETERS,
     PileupLimits,
+    contract_frame_samples_min,
+    validate_frame_floor,
     validate_parameters,
 )
 from ..scope_sums import ScopeSumGeometry
@@ -1338,6 +1341,8 @@ class IIODigitizerBackend(DigitizerBackend):
                 self._require_mca_contract(self._pp)
                 if name in PARAMETERS:
                     validate_parameters({name: int(value)})
+                    if name == "frame_samples":
+                        validate_frame_floor(int(value), self._frame_samples_min(self._pp))
                     if name == "psd_zero_crossing_mode":
                         self._validate_psd_mode(int(value))
                 if name == "enable" and value == "1":
@@ -3246,12 +3251,14 @@ class IIODigitizerBackend(DigitizerBackend):
             version = int(pp.attrs["parameter_abi_version"].value)
             units = str(pp.attrs["parameter_units"].value).strip()
             limits = self._pileup_limits(pp)
+            frame_samples_min = self._frame_samples_min(pp)
         except (KeyError, ValueError, OSError) as exc:
             return {"supported": False, "reason": f"Cannot discover MCA ABI: {exc}"}
         return {"supported": version == 2 and units == "adc_samples",
                 "parameter_abi_version": version, "parameter_units": units,
                 "pileup_window_raw_max": limits.window_raw_max,
-                "pileup_nonfinal_beats_max": limits.nonfinal_beats_max}
+                "pileup_nonfinal_beats_max": limits.nonfinal_beats_max,
+                "frame_samples_min": frame_samples_min}
 
     @staticmethod
     def _pileup_limits(pp: iio.Device | None) -> PileupLimits:
@@ -3274,6 +3281,21 @@ class IIODigitizerBackend(DigitizerBackend):
             )
         )
         return PileupLimits(window_raw_max=window, nonfinal_beats_max=budget)
+
+    @staticmethod
+    def _frame_samples_min(pp: iio.Device | None) -> int:
+        """MCA frame floor in ADC samples that the driver enforces.
+
+        vdpp-pulse-processor.c reports read-only frame_samples_min=16 since
+        PetaLinux a866a13 and rejects a shorter store with ERANGE. Older
+        ABI2 drivers lack the attribute; the reference preflight still
+        applies 16 there, and a stricter reported floor is honoured.
+        """
+        if pp is None or "frame_samples_min" not in pp.attrs:
+            return FRAME_SAMPLES_MIN
+        return contract_frame_samples_min(
+            {"frame_samples_min": int(pp.attrs["frame_samples_min"].value)}
+        )
 
     @property
     def mca_configuration_lock(self) -> threading.RLock:
@@ -3305,6 +3327,7 @@ class IIODigitizerBackend(DigitizerBackend):
             complete=True,
             pileup_limits=self._pileup_limits(self._pp),
         )
+        validate_frame_floor(values["frame_samples"], self._frame_samples_min(self._pp))
         self._validate_psd_mode(values["psd_zero_crossing_mode"])
         with self.mca_configuration_lock:
             pp = self._pp

@@ -602,6 +602,21 @@ class MCAController(QWidget):
             return field_max
         return limit if type(limit) is int and 0 < limit <= field_max else field_max
 
+    def _frame_minimum_ns(self) -> int:
+        """The driver's frame floor in ns, or the spec bound if unknown.
+
+        Drivers since PetaLinux a866a13 report frame_samples_min and refuse
+        shorter windows with ERANGE; the spec already holds their 16-sample
+        floor. Runs during construction, so an unreadable contract keeps
+        the spec bound instead of raising.
+        """
+        spec_min = int(_mca_widget_spec(MCAParam.FRAME_SAMPLES).min_val)
+        try:
+            floor = self._mca.frame_samples_min()
+        except ValueError:
+            return spec_min
+        return max(2 * floor, spec_min) if type(floor) is int else spec_min
+
     def _load_hardware_state(self) -> None:
         if self._mca.dc_blocker_supported():
             with QSignalBlocker(self._dc_bypass):
@@ -612,6 +627,9 @@ class MCAController(QWidget):
         self.ui.comboBaseline.setCurrentIndex(self._mca.get_baseline_window())
         self.ui.spinPretrigger.setValue(self._mca.get_pretrigger_samples() * 2)
         self.ui.sliderPretrigger.setValue(self._mca.get_pretrigger_samples() * 2)
+        frame_minimum = self._frame_minimum_ns()
+        self.ui.spinFrameSamples.setMinimum(frame_minimum)
+        self.ui.sliderFrameSamples.setMinimum(frame_minimum)
         self.ui.spinFrameSamples.setValue(self._mca.get_frame_samples() * 2)
         self.ui.sliderFrameSamples.setValue(self._mca.get_frame_samples() * 2)
         self.ui.comboBinning.setCurrentIndex(self._mca.get_energy_bin())

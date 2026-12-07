@@ -219,6 +219,57 @@ def test_pileup_field_maximum_follows_the_driver(qtbot, monkeypatch):
     assert controller.ui.spinPileupWindow.maximum() == 255
 
 
+@pytest.mark.parametrize("frame", [4, 8, 12])
+def test_frames_below_the_16_sample_floor_are_refused(frame):
+    # PetaLinux a866a13: a store below 16 samples returns ERANGE and the reset
+    # readback 4 cannot START; older ABI2 drivers get the same preflight.
+    with pytest.raises(ValueError, match=r"frame_samples: expected integer 16\.\.4096"):
+        validate_parameters(DEFAULT_PARAMETERS | {"frame_samples": frame}, complete=True)
+    with pytest.raises(ValueError, match="frame_samples"):
+        validate_parameters({"frame_samples": frame})
+    validate_parameters(DEFAULT_PARAMETERS | {"frame_samples": 16}, complete=True)
+
+
+def test_contract_reports_the_frame_floor_and_honours_a_stricter_one():
+    b = backend()
+    assert b.mca_parameter_contract()["frame_samples_min"] == 16  # Attribute absent.
+    b._pp.attrs["frame_samples_min"] = SimpleNamespace(value="16\n")
+    assert MultiChannelAnalyzer(b).frame_samples_min() == 16
+    b._pp.attrs["frame_samples_min"].value = "32"
+    assert MultiChannelAnalyzer(b).frame_samples_min() == 32
+    with pytest.raises(ValueError, match=r"56 ns \(28 samples\).*minimum of 64 ns"):
+        b.prepare_mca_configuration(DEFAULT_PARAMETERS | {"frame_samples": 28})
+    assert b._pp.attrs["parameter_abi_ack"].value == "0"
+    b.prepare_mca_configuration(dict(DEFAULT_PARAMETERS))
+    with pytest.raises(ValueError, match="minimum of 64 ns"):
+        b.set_dpp_frame_samples(28)
+    assert b._pp.attrs["frame_samples"].value == "128"
+    b.set_dpp_frame_samples(32)
+    assert b._pp.attrs["frame_samples"].value == "32"
+    b._pp.attrs["frame_samples_min"].value = "8"  # Never below the 16-sample floor.
+    assert MultiChannelAnalyzer(b).frame_samples_min() == 16
+    b._pp.attrs["frame_samples_min"].value = "0"
+    contract = b.mca_parameter_contract()
+    assert not contract["supported"] and "frame_samples_min" in contract["reason"]
+
+
+def test_frame_window_minimum_follows_the_driver(qtbot, monkeypatch):
+    mca = create_offline_digitizer(0).mca
+    controller = MCAController(mca, channel=0)
+    qtbot.addWidget(controller)
+    # 16 samples x 2 ns; the 256 ns default stays selected.
+    assert controller.ui.spinFrameSamples.minimum() == 32
+    assert controller.ui.sliderFrameSamples.minimum() == 32
+    assert controller.ui.spinFrameSamples.value() == 256
+    monkeypatch.setattr(mca, "frame_samples_min", lambda: 32)
+    controller._load_hardware_state()
+    assert controller.ui.spinFrameSamples.minimum() == 64
+    assert controller.ui.sliderFrameSamples.minimum() == 64
+    monkeypatch.setattr(mca, "frame_samples_min", Mock(side_effect=ValueError("unreadable")))
+    controller._load_hardware_state()  # Construction-time readback never raises.
+    assert controller.ui.spinFrameSamples.minimum() == 32
+
+
 def test_settings_documents_use_the_connected_driver_budget():
     from nlab.utils.settings_io import apply_channel_hardware
 
@@ -347,7 +398,7 @@ def test_gui_ns_timing_and_native_driver_derived_reciprocal(qtbot):
     qtbot.addWidget(view)
     try:
         assert view.ui.spinFrameSamples.suffix() == " ns"
-        assert view.ui.spinFrameSamples.minimum() == 8
+        assert view.ui.spinFrameSamples.minimum() == 32  # 16-sample driver floor.
         assert view.ui.spinFrameSamples.singleStep() == 8
         view.ui.spinTrapR.setValue(32)
         view.ui.spinTrapR.editingFinished.emit()
