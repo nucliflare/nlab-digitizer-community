@@ -95,6 +95,13 @@ class IIOIDSUnavailableError(RuntimeError):
     """Required IIO devices or HV readbacks for one channel are unavailable."""
 
 
+# Startup-probe errors that disable this channel's PSU instead of the whole
+# connection; see the probe in IIOIDSBackend.__init__.
+_PSU_UNAVAILABLE_ERRNOS = frozenset({
+    errno.EINVAL, errno.EIO, errno.ENODEV, errno.ENXIO, errno.ETIMEDOUT, errno.EBUSY,
+})
+
+
 def _find_device(context: iio.Context, *names: str) -> iio.Device | None:
     """Find the first device whose IIO name matches one of *names*."""
     for name in names:
@@ -314,13 +321,20 @@ class IIOIDSBackend(IDSBackend):
         # write to the supply. A failed read means PSU unavailable, not proof
         # that the module is physically absent. This fallback is unit-tested;
         # EINVAL handling is based on the reported startup failure, not a
-        # driver-defined module-presence flag. Transport errors still propagate.
+        # driver-defined module-presence flag. Since PetaLinux 1a63dfe
+        # mcp3564_read_raw() returns the conversion's own errno instead of
+        # EINVAL: ETIMEDOUT when data-ready never comes, EBUSY when the
+        # conversion does not finish. ETIMEDOUT is also libiio's network
+        # timeout, so it counts only while the target still answers a read
+        # that starts no conversion. Transport errors still propagate.
         try:
             self._read_hv_feedback(self._devices)
             initial_dac_raw = int(self._devices.hv_output.attrs["raw"].value)
             dac_scale_mv = self._scales.get(self._devices.hv_output)
         except OSError as exc:
-            if exc.errno not in {errno.EINVAL, errno.EIO, errno.ENODEV, errno.ENXIO}:
+            if exc.errno not in _PSU_UNAVAILABLE_ERRNOS or (
+                exc.errno == errno.ETIMEDOUT and not self._target_responds()
+            ):
                 raise
             raise IIOIDSUnavailableError(
                 f"IIO IDS backend ch{channel}: required HV ADC/DAC readback "
@@ -380,6 +394,19 @@ class IIOIDSBackend(IDSBackend):
         # pylibiio Context has no public close() in the supported 0.25/0.26
         # bindings. Owned contexts are released with this backend object.
         log.info("IIO IDS backend: closing ch%d", self._ch)
+
+    def _target_responds(self) -> bool:
+        """Whether the context still answers a read that starts no conversion.
+
+        mcp3564_read_raw() serves ``scale`` from its table without SPI
+        traffic, so this succeeds while the target is reachable even when a
+        converter times out, and fails when the transport itself timed out.
+        """
+        try:
+            float(self._devices.adc.attrs["scale"].value)
+        except (OSError, KeyError, ValueError):
+            return False
+        return True
 
     # ---- scaled IIO helpers ----
 

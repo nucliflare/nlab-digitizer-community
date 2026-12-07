@@ -671,7 +671,12 @@ def test_factory_continues_when_channel_ids_devices_are_absent(
 
 @pytest.mark.parametrize("channel", [0, 1])
 @pytest.mark.parametrize("converter", ["mcp3564r", "ad5686r"])
-@pytest.mark.parametrize("error_number", [errno.EINVAL, errno.EIO, errno.ENODEV, errno.ENXIO])
+# EINVAL until PetaLinux 1a63dfe; since then mcp3564_read_raw() returns the
+# conversion's own errno: ETIMEDOUT (data-ready never set) or EBUSY.
+@pytest.mark.parametrize(
+    "error_number",
+    [errno.EINVAL, errno.EIO, errno.ENODEV, errno.ENXIO, errno.ETIMEDOUT, errno.EBUSY],
+)
 def test_factory_disables_psu_when_required_hv_readback_fails(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -734,6 +739,11 @@ def test_hv_probe_does_not_hide_transport_or_permission_errors(
     input_channel = device.find_channel("voltage0", converter == "ad5686r")
     assert input_channel is not None
     input_channel.attrs["raw"] = cast(_Attr, _ReadErrorAttr(error_number))
+    # A transport timeout also fails the read that starts no conversion;
+    # only a target that still answers it has a timed-out converter.
+    adc = context.find_device("mcp3564r")
+    assert adc is not None
+    adc.attrs["scale"] = cast(_Attr, _ReadErrorAttr(error_number))
     monkeypatch.setattr(iio, "Context", lambda uri: context)
 
     with pytest.raises(OSError) as caught:

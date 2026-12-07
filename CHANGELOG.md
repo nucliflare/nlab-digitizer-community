@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The default event decoder (HW101 SW103023–SW103025, ABI2) covers both and
     stays labelled unverified: 122 changes only how the receiver keeps the end
     record, not the event bytes. Captures record the actual revision.
+- **A timed-out HV converter disables only that channel's PSU** — since
+  PetaLinux `1a63dfe` a failed MCP3564 read reports ETIMEDOUT or EBUSY instead
+  of EINVAL, and connecting then failed for the whole channel.
+  - Scope and MCA connect again and only the PSU is unavailable, as with
+    EINVAL.
+  - ETIMEDOUT counts as a converter fault only while the board still answers
+    a read that starts no conversion; a network timeout still fails the
+    connection.
 
 ## [0.9.10] — 2026-12-07
 
