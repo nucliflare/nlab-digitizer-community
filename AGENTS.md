@@ -117,6 +117,19 @@ Additional rules:
   16-byte records. Keep the IIO record layout distinct from the same-sized legacy NDMA
   v1 event record and preserve the NDMA version distinction.
 
+## HV control
+
+- HV OFF latches under the backend state lock before any I/O and commands DAC raw 0
+  without a temperature read; polls, edits and loaded settings must not drive the
+  output until an explicit ON. OFF is a zero command, not proof of discharge: the
+  Hamamatsu modules keep their unswitched 12 V feed, and `pwr_0_en`/`pwr_1_en`
+  switch head rails, not HV.
+- Opening the PSU panel or loading settings writes no HV output state. Keep the
+  requested setpoint separate from the ADC readback.
+- Probe compensation reads only the channel's `cha_temp`/`chb_temp` TMP117. Never
+  substitute `HAT_temp`, the MCP3564 die sensor or the ADS5407 code; a failed probe
+  read applies no new correction.
+
 ## MCA configuration and snapshots
 
 - Pulse-processor measurement-configuration writes are rejected while acquisition or

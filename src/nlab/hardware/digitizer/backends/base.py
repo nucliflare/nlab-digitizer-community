@@ -544,7 +544,22 @@ class IDSBackend(ABC):
 
     # ---- HV bias supply ----
     @abstractmethod
-    def set_hv_voltage(self, val: float) -> None: ...
+    def set_hv_voltage(self, val: float) -> None:
+        """Store the requested HV magnitude; drive it only while the output is on."""
+        ...
+
+    @abstractmethod
+    def get_hv_voltage_setpoint(self) -> float:
+        """The requested HV magnitude, independent of the ADC readback."""
+        ...
+
+    @abstractmethod
+    def set_hv_output_enabled(self, enabled: bool) -> None:
+        """Explicit HV output ON, or a latched OFF that commands DAC zero."""
+        ...
+
+    @abstractmethod
+    def get_hv_output_enabled(self) -> bool: ...
 
     @abstractmethod
     def get_hv_adc_voltage(self) -> float: ...
@@ -557,10 +572,14 @@ class IDSBackend(ABC):
     def set_hv_compens_tref(self, val: float) -> None: ...
 
     @abstractmethod
-    def set_hv_compens_mode(self, val: int) -> None: ...
+    def set_hv_compens_mode(self, val: int) -> None:
+        """0 = disabled, 1 = the channel's own probe temperature sensor."""
+        ...
 
     @abstractmethod
-    def get_hv_compens_output(self) -> float: ...
+    def get_hv_compens_output(self) -> float:
+        """The commanded (compensated) HV; 0 while the output is off."""
+        ...
 
     # ---- temperature sensors ----
     @abstractmethod

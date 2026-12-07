@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections import deque
 from collections.abc import Callable, Mapping
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtGui import QStandardItemModel
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDoubleSpinBox, QWidget
 
 from nlab.analysis.dose_calibration import PsuDoseCalibrationSnapshot
 from nlab.hardware.digitizer.hv import HV_PARAMETER_SPECS, HVParam, HVSupply
-from nlab.hardware.digitizer.scope import RangeSpec, choice_default, range_spec
+from nlab.hardware.digitizer.scope import RangeSpec, range_spec
 from nlab.ui.ui_psu_view import Ui_PSUView
 from nlab.views import theme
 from nlab.views.panel_status import PanelStatus
@@ -28,8 +30,12 @@ def _range_spec(param: HVParam) -> RangeSpec:
     return range_spec(HV_PARAMETER_SPECS, param)
 
 
-def _choice_default(param: HVParam) -> int:
-    return choice_default(HV_PARAMETER_SPECS, param)
+_PROBE_COMPENSATION_INDEX = 1
+
+
+def _temperature_text(value: float) -> str:
+    """A missing sensor reads NaN; show a dash rather than "nan"."""
+    return "—" if math.isnan(value) else f"{value:.1f}"
 
 
 class PSUController(QWidget):
@@ -37,6 +43,9 @@ class PSUController(QWidget):
 
     Loaded from ui_psu_view.ui.  Accepts an HVSupply instance which wraps
     the IDS IIO backend for SiPM/HV bias and temperature monitoring.
+
+    Opening the panel writes nothing: it shows the supply's requested voltage
+    and output state as found. Only HV ON drives the output; HV OFF latches.
     """
 
     session_readback = Signal(object)
@@ -65,10 +74,12 @@ class PSUController(QWidget):
         self._session_replay_active = False
         self._replay_resume_monitoring = False
         self._latest_readback: PSUReadback | None = None
+        self._probe_temperature_available = False
+        self._hv_compens_mode_index = 0
 
         self._setup_plot()
         self._apply_parameter_specs()
-        self._send_defaults()
+        self._configure_compensation_modes()
         self._load_hardware_state()
         self._connect_signals()
 
@@ -107,26 +118,37 @@ class PSUController(QWidget):
             apply(self.ui.spinSipmCompensTref, _range_spec(HVParam.SIPM_COMPENS_TREF))
 
     # ------------------------------------------------------------------
-    # Write defaults to hardware, then read back
+    # Read the supply's state; opening the panel writes nothing
     # ------------------------------------------------------------------
 
-    def _send_defaults(self) -> None:
+    def _configure_compensation_modes(self) -> None:
+        """Offer probe compensation only when this channel has a probe sensor."""
         try:
-            self.hv.set_hv_voltage(_range_spec(HVParam.HV_VOLTAGE).default)
-            self.hv.set_hv_compens_ct(_range_spec(HVParam.HV_COMPENS_CT).default)
-            self.hv.set_hv_compens_tref(_range_spec(HVParam.HV_COMPENS_TREF).default)
-            self.hv.set_hv_compens_mode(_choice_default(HVParam.HV_COMPENS_MODE))
-            self.hv.set_temp_digital_enable(_choice_default(HVParam.TEMP_DIGITAL_ENABLE))
-            if self._sipm_available:
-                self.hv.set_sipm_enable(_choice_default(HVParam.SIPM_ENABLE))
-                self.hv.set_sipm_voltage(_range_spec(HVParam.SIPM_VOLTAGE).default)
-                self.hv.set_sipm_compens_ct(_range_spec(HVParam.SIPM_COMPENS_CT).default)
-                self.hv.set_sipm_compens_tref(_range_spec(HVParam.SIPM_COMPENS_TREF).default)
-                self.hv.set_sipm_compens_mode(_choice_default(HVParam.SIPM_COMPENS_MODE))
+            available = self.hv.probe_temperature_available()
         except Exception:
-            log.exception("Failed to send HV defaults")
+            log.exception("Failed to check the HV probe temperature sensor")
+            available = False
+        self._probe_temperature_available = available
+        model = self.ui.comboHvCompensMode.model()
+        if isinstance(model, QStandardItemModel):
+            item = model.item(_PROBE_COMPENSATION_INDEX)
+            if item is not None:
+                item.setEnabled(available)
+                item.setToolTip(
+                    "" if available else
+                    "This channel has no probe TMP117 (cha_temp/chb_temp); "
+                    "board temperatures are not substituted."
+                )
 
     def _load_hardware_state(self) -> None:
+        try:
+            self._show_hv_output_state(self.hv.get_hv_output_enabled())
+            setpoint = self.hv.get_hv_voltage_setpoint()
+            self.ui.spinHvVoltage.blockSignals(True)
+            self.ui.spinHvVoltage.setValue(setpoint)
+            self.ui.spinHvVoltage.blockSignals(False)
+        except Exception:
+            log.exception("Failed to read the HV setpoint and output state")
         try:
             hv_voltage = self.hv.get_hv_adc_voltage()
             hv_compens_output = self.hv.get_hv_compens_output()
@@ -139,14 +161,15 @@ class PSUController(QWidget):
             sipm_overload: int | None = None
             sipm_compens_output: float | None = None
 
-            self.ui.spinHvVoltage.setValue(hv_voltage)
             self.ui.lblHvVoltage.setText(f"{hv_voltage:.1f}")
             self.ui.lblHvCompensOutput.setText(f"{hv_compens_output:.1f}")
 
-            self.ui.lblTempAnalog.setText(f"{temp_analog:.1f}")
-            self.ui.lblTempDigital.setText(f"{temp_digital:.1f}")
-            self.ui.lblTempDigitalStatus.setText(str(temp_digital_status))
-            self.ui.lblAdsTemp.setText(f"{ads_temp:.1f}")
+            self.ui.lblTempAnalog.setText(_temperature_text(temp_analog))
+            self.ui.lblTempDigital.setText(_temperature_text(temp_digital))
+            self.ui.lblTempDigitalStatus.setText(
+                "present" if temp_digital_status else "absent"
+            )
+            self.ui.lblAdsTemp.setText(f"{ads_temp:.0f}")
 
             if self._sipm_available:
                 sipm_voltage = self.hv.get_sipm_adc_voltage()
@@ -208,10 +231,10 @@ class PSUController(QWidget):
             )
 
         ui.spinHvVoltage.editingFinished.connect(self._on_hv_voltage_changed)
+        ui.btnHvOn.clicked.connect(lambda: self._on_hv_output_requested(True))
+        ui.btnHvOff.clicked.connect(lambda: self._on_hv_output_requested(False))
 
-        ui.comboHvCompensMode.currentIndexChanged.connect(
-            lambda i: write("PSU: hv_compens_mode=%d", i, hv.set_hv_compens_mode)
-        )
+        ui.comboHvCompensMode.currentIndexChanged.connect(self._on_hv_compens_mode_changed)
         ui.spinHvCompensCt.editingFinished.connect(
             lambda: write(
                 "PSU: hv_compens_ct=%.4f", ui.spinHvCompensCt.value(), hv.set_hv_compens_ct
@@ -238,14 +261,67 @@ class PSUController(QWidget):
             return
         write()
 
-    def _write_hv_setting[V](self, message: str, value: V, setter: Callable[[V], None]) -> None:
-        """Log and apply one GUI-driven IDS write unless replay owns the hardware."""
+    def _write_hv_setting[V](self, message: str, value: V, setter: Callable[[V], None]) -> bool:
+        """Log and apply one GUI-driven IDS write unless replay owns the hardware.
+
+        A rejected write (for example a failed probe-temperature read) is
+        reported in the panel; the backend keeps its previous value.
+        """
 
         def write() -> None:
             log.debug(message, value)
             setter(value)
 
-        self._apply_hardware_write(write)
+        try:
+            self._apply_hardware_write(write)
+        except Exception as exc:
+            log.exception("PSU setting rejected")
+            self.status.setText(f"HV setting not applied: {exc}")
+            return False
+        return True
+
+    def _show_hv_output_state(self, enabled: bool) -> None:
+        self.ui.lblHvOutputState.setText("ON" if enabled else "OFF")
+        self.ui.btnHvOn.setEnabled(not enabled and not self._replay_hardware_interlocked)
+        # OFF stays available during replay: it only ever removes drive.
+        self.ui.btnHvOff.setEnabled(enabled)
+
+    def _on_hv_output_requested(self, enabled: bool) -> None:
+        if enabled and self._replay_hardware_interlocked:
+            return
+        state = "ON" if enabled else "OFF"
+        try:
+            self.hv.set_hv_output_enabled(enabled)
+        except Exception as exc:
+            log.exception("PSU: HV output %s failed", state)
+            self.status.setText(f"HV {state} failed: {exc}")
+        else:
+            log.info("PSU: HV output %s", state)
+            self.status.setText("")
+        try:
+            self._show_hv_output_state(self.hv.get_hv_output_enabled())
+        except Exception:
+            log.exception("Failed to read the HV output state")
+        if self._worker is None:
+            self._refresh_hv_output_labels()
+
+    def _refresh_hv_output_labels(self) -> None:
+        try:
+            self.ui.lblHvCompensOutput.setText(f"{self.hv.get_hv_compens_output():.1f}")
+            self.ui.lblHvVoltage.setText(f"{self.hv.get_hv_adc_voltage():.1f}")
+        except Exception:
+            log.exception("PSU: HV readback after an output change failed")
+
+    def _on_hv_compens_mode_changed(self, index: int) -> None:
+        if self._write_hv_setting(
+            "PSU: hv_compens_mode=%d", index, self.hv.set_hv_compens_mode,
+        ):
+            self._hv_compens_mode_index = index
+            return
+        combo = self.ui.comboHvCompensMode
+        combo.blockSignals(True)
+        combo.setCurrentIndex(self._hv_compens_mode_index)
+        combo.blockSignals(False)
 
     def set_replay_hardware_interlock(
         self,
@@ -262,11 +338,15 @@ class PSUController(QWidget):
         for widget in (
             self.ui.groupSipm,
             self.ui.groupSipmCompens,
-            self.ui.groupHv,
+            self.ui.spinHvVoltage,
             self.ui.groupHvCompens,
             self.ui.comboTempDigitalEnable,
         ):
             widget.setEnabled(not enabled)
+        try:
+            self._show_hv_output_state(self.hv.get_hv_output_enabled())
+        except Exception:
+            log.exception("Failed to read the HV output state")
         self.ui.btnStartMonitor.setEnabled(not enabled and self._worker_thread is None)
         self.ui.btnStopMonitor.setEnabled(not enabled and self._worker_thread is not None)
         if not enabled:
@@ -381,12 +461,18 @@ class PSUController(QWidget):
         if self._replay_hardware_interlocked:
             return
         val = self.ui.spinHvVoltage.value()
-        log.debug("PSU: hv_voltage=%.2f", val)
-        self.hv.set_hv_voltage(val)
+        if not self._write_hv_setting("PSU: hv_voltage=%.2f", val, self.hv.set_hv_voltage):
+            try:
+                setpoint = self.hv.get_hv_voltage_setpoint()
+            except Exception:
+                log.exception("Failed to read the HV setpoint")
+                return
+            self.ui.spinHvVoltage.blockSignals(True)
+            self.ui.spinHvVoltage.setValue(setpoint)
+            self.ui.spinHvVoltage.blockSignals(False)
+            return
         if self._worker is None:
-            readback = self.hv.get_hv_adc_voltage()
-            self.ui.lblHvVoltage.setText(f"{readback:.1f}")
-            log.debug("PSU: hv readback=%.1f", readback)
+            self._refresh_hv_output_labels()
 
     def _on_sipm_voltage_changed(self) -> None:
         if self._replay_hardware_interlocked:
@@ -448,6 +534,7 @@ class PSUController(QWidget):
             elif isinstance(widget, QDoubleSpinBox):
                 widget.setValue(float(value))
             widget.blockSignals(False)
+        self._hv_compens_mode_index = self.ui.comboHvCompensMode.currentIndex()
 
     def configuration_settings(self) -> dict[str, int]:
         return {
@@ -601,7 +688,7 @@ class PSUController(QWidget):
         self.ui.lblHvVoltage.setText(f"{rb.hv_voltage:.1f}")
         self.ui.lblHvCompensOutput.setText(f"{rb.hv_compens_output:.1f}")
 
-        self.ui.lblTempAnalog.setText(f"{rb.temp_analog:.1f}")
-        self.ui.lblTempDigital.setText(f"{rb.temp_digital:.1f}")
-        self.ui.lblTempDigitalStatus.setText(str(rb.temp_digital_status))
-        self.ui.lblAdsTemp.setText(f"{rb.ads_temp:.1f}")
+        self.ui.lblTempAnalog.setText(_temperature_text(rb.temp_analog))
+        self.ui.lblTempDigital.setText(_temperature_text(rb.temp_digital))
+        self.ui.lblTempDigitalStatus.setText("present" if rb.temp_digital_status else "absent")
+        self.ui.lblAdsTemp.setText(f"{rb.ads_temp:.0f}")

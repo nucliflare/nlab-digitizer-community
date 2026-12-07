@@ -13,6 +13,7 @@ from nlab.utils.settings_io import (
     FORMAT_VERSION,
     apply_channel_hardware,
     apply_mca_hardware,
+    apply_psu_hardware,
     channel_application_entry,
     channel_entry,
     collect_channel_hardware,
@@ -297,6 +298,59 @@ def test_apply_channel_hardware_includes_write_only_and_previously_missing_value
     hv.set_hv_compens_tref.assert_called_once_with(21.5)
     hv.set_sipm_enable.assert_called_once_with(1)
     hv.set_sipm_compens_mode.assert_called_once_with(2)
+
+
+@pytest.mark.parametrize("mode", [2, 3])
+def test_removed_hv_compensation_modes_are_rejected_before_any_hardware_write(
+    mode: int,
+) -> None:
+    scope = Mock()
+    hv = Mock()
+    settings = {
+        "scope": {"trigger_level": -42},
+        "psu": {"hv_voltage": 500.0, "hv_compens_mode": mode},
+    }
+
+    with pytest.raises(ValueError, match=f"HV compensation mode {mode} is no longer supported"):
+        apply_channel_hardware(scope, None, hv, settings)
+
+    scope.set_trigger_level.assert_not_called()
+    hv.set_hv_voltage.assert_not_called()
+    hv.set_hv_compens_mode.assert_not_called()
+
+
+def test_probe_compensation_is_rejected_before_writes_on_a_board_without_the_probe() -> None:
+    scope = Mock()
+    hv = Mock()
+    hv.probe_temperature_available.return_value = False
+    settings = {
+        "scope": {"trigger_level": -42},
+        "psu": {"hv_voltage": 500.0, "hv_compens_mode": 1},
+    }
+
+    with pytest.raises(ValueError, match="needs this channel's probe TMP117"):
+        apply_channel_hardware(scope, None, hv, settings)
+
+    scope.set_trigger_level.assert_not_called()
+    hv.set_hv_voltage.assert_not_called()
+
+
+def test_psu_settings_apply_the_compensation_law_before_the_setpoint() -> None:
+    calls: list[str] = []
+    hv = Mock()
+    hv.sipm_available.return_value = False
+    for name in ("set_hv_voltage", "set_hv_compens_ct", "set_hv_compens_tref",
+                 "set_hv_compens_mode", "set_temp_digital_enable"):
+        getattr(hv, name).side_effect = lambda *_args, name=name: calls.append(name)
+
+    apply_psu_hardware(hv, {"psu": {
+        "hv_voltage": 700.0, "hv_compens_ct": 0.05, "hv_compens_tref": 22.0,
+        "hv_compens_mode": 1, "temp_digital_enable": 0,
+    }})
+
+    assert calls[-1] == "set_hv_voltage"
+    # Loading settings never switches the HV output on.
+    hv.set_hv_output_enabled.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **HV output is switched by explicit HV ON / HV OFF** (PetaLinux `48affdb`,
+  `hat-hv-control-review-2026-11-26.md`):
+  - Opening the Power Supply panel no longer writes 100 V to the HV DAC. It
+    shows the supply as found: a running output stays ON at its voltage, a
+    zero DAC code shows OFF.
+  - **HV OFF** latches before any I/O and commands DAC raw 0 without reading a
+    temperature. Monitoring polls, compensation updates and setting changes,
+    including a loaded configuration, cannot drive the output again until
+    **HV ON**. A failed zero write still leaves the output latched off.
+  - Closing the connection uses the same OFF. Before, it requested 0 V but
+    still added the temperature correction, so the DAC could keep a small
+    nonzero code that a later poll raised.
+  - OFF is a zero-output command. The Hamamatsu modules keep their unswitched
+    12 V feed, so watch the ADC voltage for the actual decay.
+- **HV setpoint range is 0–1250 V**, and the editor shows the requested
+  voltage, not the ADC measurement. Before, the editor was filled from the
+  ADC readout, so a saved configuration could store the measured value as
+  the request.
+- **HV probe compensation uses only the probe sensor** — temperature
+  compensation now needs the channel's own probe TMP117 (`cha_temp`/`chb_temp`).
+  - The HAT board sensor is no longer substituted, so .134, which has only
+    `HAT_temp`, offers **Disabled** only; direct HV control is unchanged.
+  - The Analog mode, which read the MCP3564 die temperature rather than a
+    probe, and the unusable Mode 3 are removed. A saved configuration that
+    selects them, or selects probe compensation on a board without the probe
+    sensor, is rejected before any hardware write.
+  - A failed probe read applies no new correction; the edit or HV ON that
+    needed it is refused and reported.
+  - Settings apply the compensation law before the setpoint.
+- **Power Supply temperature labels** name their sensors: MCP3564 die, Probe
+  and ADS5407 (raw). A missing probe sensor shows a dash instead of "nan".
+
 ### Fixed
 
 - **Dose calibration log no longer labels raw sensor codes as °C** — the

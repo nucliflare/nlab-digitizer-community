@@ -1288,9 +1288,22 @@ The SiPM and HV voltage settings control their respective discovered supplies;
 the SiPM enable control switches its supported bias path. Distinguish a requested
 setpoint from measured voltage and current telemetry.
 
-The HV setpoint range is **100–1250 V**. Entering zero selects **100 V** when
-you press Enter or move focus to another control.
-The ADC voltage continues to show the measured output independently.
+**Set voltage** is the requested HV magnitude, **0–1250 V**. It drives the
+supply only while the output is **ON**; with the output **OFF** the value is kept
+and **HV ON** applies it. The ADC voltage is a separate measurement, and the
+editor is never filled from it.
+
+**HV OFF** commands DAC zero and latches: monitoring, compensation updates and
+setting changes (including a loaded configuration) cannot drive the output until
+you press **HV ON**. OFF reads no temperature, and a failed zero write still
+leaves the output latched off. The Hamamatsu modules keep their unswitched 12 V
+feed, so OFF is a zero-output command, not proof of discharge: watch the ADC
+voltage decay. Closing the connection switches the output OFF.
+
+Opening the panel writes nothing. It shows the supply as found: a running output
+stays ON at its present voltage, a zero DAC code shows OFF. Loading a
+configuration stores the setpoint and compensation but never switches the
+output ON.
 
 Use the displayed units and hardware limits, plus the detector's own rating.
 Changing bias changes detector gain and can invalidate energy/PSD calibration.
@@ -1301,6 +1314,18 @@ Never infer a safe voltage from an example configuration or an offline replay.
 Mode selects the available compensation behavior. Ct specifies the bias
 temperature coefficient and Tref the reference temperature, using the control's
 displayed units. SiPM and HV compensation belong to separate supply paths.
+
+HV **Probe sensor** adds Ct × (T − Tref) volts to the requested voltage, using the
+TMP117 on this channel's scintillation probe (`cha_temp`/`chb_temp`). The HAT
+board sensor, the MCP3564 die temperature and the ADS5407 code measure other
+things and are never substituted: on a board without the probe sensor only
+**Disabled** is available, and HV control works without compensation. A failed
+probe read applies no new correction; the setting or HV ON that needed it is
+refused and reported. The former Analog mode (the MCP3564 die temperature) and
+Mode 3 were removed. A saved configuration that selects them, or selects probe
+compensation on a board without the probe sensor, is rejected before any
+hardware write. Compensation updates run with PSU monitoring: while
+monitoring is stopped or paused the last commanded voltage stays.
 
 Apply coefficients measured for the actual detector and check the temperature
 source and resulting voltage. The breakdown-voltage coefficient can differ

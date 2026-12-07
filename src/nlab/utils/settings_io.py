@@ -18,7 +18,7 @@ from typing import Any, cast
 import yaml
 
 from nlab.acquisition_policy import MCA_FIXED_LOW_PASS_PRESET
-from nlab.hardware.digitizer.hv import HVSupply
+from nlab.hardware.digitizer.hv import HV_PARAMETER_SPECS, HVParam, HVSupply
 from nlab.hardware.digitizer.mca import MultiChannelAnalyzer
 from nlab.hardware.digitizer.mca_parameters import validate_document
 from nlab.hardware.digitizer.scope import (
@@ -298,19 +298,56 @@ def apply_mca_hardware(
     mca.reconfigure_while_running(lambda: _apply_mca(mca, mca_settings))
 
 
+def validate_psu_settings(
+    settings: Mapping[str, Any], hv: HVSupply | None = None,
+) -> None:
+    """Reject saved HV settings this version or this board cannot apply.
+
+    Runs before any hardware write. Compensation modes 2 (MCP3564 die
+    temperature, not the probe) and 3 were removed; mode 1 needs the
+    channel's probe TMP117, which some boards (e.g. .134) do not have.
+    """
+    if not isinstance(settings.get("psu"), Mapping):
+        return
+    psu = _mapping(settings, "psu")
+    if "hv_compens_mode" in psu:
+        mode = int(psu["hv_compens_mode"])
+        if mode not in (0, 1):
+            raise ValueError(
+                f"Saved HV compensation mode {mode} is no longer supported: use "
+                "0 (disabled) or 1 (the channel's probe TMP117). The analog mode "
+                "read the MCP3564 die temperature, not the probe."
+            )
+        if mode == 1 and hv is not None and not hv.probe_temperature_available():
+            raise ValueError(
+                "Saved HV probe-temperature compensation needs this channel's probe "
+                "TMP117 (cha_temp/chb_temp), which the board does not expose; set the "
+                "compensation mode to 0 in the configuration to load it here."
+            )
+    if "hv_voltage" in psu:
+        HV_PARAMETER_SPECS[HVParam.HV_VOLTAGE].validate(
+            float(psu["hv_voltage"]), "hv_voltage",
+        )
+
+
 def apply_psu_hardware(
     hv: HVSupply,
     settings: Mapping[str, Any],
 ) -> None:
-    """Apply only one channel's saved PSU settings; ignore missing PSU data."""
+    """Apply only one channel's saved PSU settings; ignore missing PSU data.
+
+    Settings never switch the HV output on: the setpoint is stored, and it
+    drives the supply only if the output is already on. The compensation law
+    is applied before the setpoint, so a running output changes once.
+    """
 
     if not isinstance(settings.get("psu"), Mapping):
         return
+    validate_psu_settings(settings, hv)
     psu = _mapping(settings, "psu")
     _apply_floats(
         psu,
         (
-            ("hv_voltage", hv.set_hv_voltage),
             ("hv_compens_ct", hv.set_hv_compens_ct),
             ("hv_compens_tref", hv.set_hv_compens_tref),
         ),
@@ -322,6 +359,7 @@ def apply_psu_hardware(
             ("temp_digital_enable", hv.set_temp_digital_enable),
         ),
     )
+    _apply_floats(psu, (("hv_voltage", hv.set_hv_voltage),))
     if hv.sipm_available():
         _apply_ints(
             psu,
@@ -356,6 +394,8 @@ def apply_channel_hardware(
         if (parameters["psd_zero_crossing_mode"] == 2
                 and 2 not in mca.filters.psd_zc.available_modes()):
             raise ValueError("PSD mode 2 is not advertised by this driver")
+    if hv is not None:
+        validate_psu_settings(settings, hv)
     if "acquisition_profile" in settings:
         profile = settings["acquisition_profile"]
         if not isinstance(profile, dict):

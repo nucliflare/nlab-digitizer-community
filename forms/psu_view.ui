@@ -159,21 +159,38 @@
             </item>
             <item row="0" column="1">
              <widget class="QDoubleSpinBox" name="spinHvVoltage">
-              <property name="toolTip"><string>Set the HV bias from 100 to 1250 V. Entering 0 selects the minimum setpoint of 100 V when you finish editing.</string></property>
+              <property name="toolTip"><string>Requested HV magnitude, 0 to 1250 V. While the output is ON the supply follows it at once; while it is OFF the value is kept and HV ON applies it. The ADC voltage below is a separate measurement.</string></property>
               <property name="correctionMode"><enum>QAbstractSpinBox::CorrectToNearestValue</enum></property>
-              <property name="minimum"><double>100.000000000000000</double></property>
+              <property name="minimum"><double>0.000000000000000</double></property>
               <property name="maximum"><double>1250.000000000000000</double></property>
               <property name="singleStep"><double>0.100000000000000</double></property>
               <property name="decimals"><number>1</number></property>
-              <property name="value"><double>100.000000000000000</double></property>
+              <property name="value"><double>0.000000000000000</double></property>
              </widget>
             </item>
             <item row="1" column="0">
+             <widget class="QLabel" name="labelHvOutputKey">
+              <property name="text"><string>Output:</string></property>
+             </widget>
+            </item>
+            <item row="1" column="1">
+             <widget class="QLabel" name="lblHvOutputState">
+              <property name="toolTip"><string>OFF commands DAC zero and stays latched until HV ON. The HV modules keep their 12 V supply, so OFF is not proof that the output has discharged; watch the ADC voltage.</string></property>
+              <property name="text"><string>—</string></property>
+             </widget>
+            </item>
+            <item row="2" column="0" colspan="2">
+             <layout class="QHBoxLayout" name="layoutHvOutputButtons">
+              <item><widget class="QPushButton" name="btnHvOn"><property name="toolTip"><string>Drive the requested voltage (with compensation, if enabled).</string></property><property name="text"><string>HV ON</string></property><property name="nlabRole" stdset="0"><string notr="true">start</string></property></widget></item>
+              <item><widget class="QPushButton" name="btnHvOff"><property name="toolTip"><string>Command zero output and keep it there: monitoring, compensation and setting changes cannot drive the supply until HV ON.</string></property><property name="text"><string>HV OFF</string></property><property name="nlabRole" stdset="0"><string notr="true">stop</string></property></widget></item>
+             </layout>
+            </item>
+            <item row="3" column="0">
              <widget class="QLabel" name="labelHvVoltageKey">
               <property name="text"><string>ADC voltage (V):</string></property>
              </widget>
             </item>
-            <item row="1" column="1">
+            <item row="3" column="1">
              <widget class="QLabel" name="lblHvVoltage">
               <property name="text"><string>—</string></property>
              </widget>
@@ -192,15 +209,14 @@
             </item>
             <item row="0" column="1">
              <widget class="QComboBox" name="comboHvCompensMode">
+              <property name="toolTip"><string>Probe sensor adds C_t × (T − T_ref) volts, using the TMP117 on this channel's scintillation probe. Board and converter temperatures are never substituted; without a probe sensor only Disabled is available.</string></property>
               <item><property name="text"><string>Disabled</string></property></item>
-              <item><property name="text"><string>Digital</string></property></item>
-              <item><property name="text"><string>Analog</string></property></item>
-              <item><property name="text"><string>Mode 3</string></property></item>
+              <item><property name="text"><string>Probe sensor</string></property></item>
              </widget>
             </item>
             <item row="1" column="0">
              <widget class="QLabel" name="labelHvCompensCt">
-              <property name="text"><string>C_t:</string></property>
+              <property name="text"><string>C_t (V/°C):</string></property>
              </widget>
             </item>
             <item row="1" column="1">
@@ -228,7 +244,7 @@
             </item>
             <item row="3" column="0">
              <widget class="QLabel" name="labelHvCompensOutputKey">
-              <property name="text"><string>Output (V):</string></property>
+              <property name="text"><string>Commanded (V):</string></property>
              </widget>
             </item>
             <item row="3" column="1">
@@ -264,7 +280,7 @@
         </item>
         <item row="1" column="0">
          <widget class="QLabel" name="labelTempAnalogKey">
-          <property name="text"><string>Analog (°C):</string></property>
+          <property name="text"><string>MCP3564 die (°C):</string></property>
          </widget>
         </item>
         <item row="1" column="1">
@@ -274,7 +290,7 @@
         </item>
         <item row="2" column="0">
          <widget class="QLabel" name="labelTempDigitalKey">
-          <property name="text"><string>Digital (°C):</string></property>
+          <property name="text"><string>Probe (°C):</string></property>
          </widget>
         </item>
         <item row="2" column="1">
@@ -284,7 +300,7 @@
         </item>
         <item row="3" column="0">
          <widget class="QLabel" name="labelTempDigitalStatusKey">
-          <property name="text"><string>Digital status:</string></property>
+          <property name="text"><string>Probe sensor:</string></property>
          </widget>
         </item>
         <item row="3" column="1">
@@ -294,7 +310,8 @@
         </item>
         <item row="4" column="0">
          <widget class="QLabel" name="labelAdsTempKey">
-          <property name="text"><string>ADS temp (°C):</string></property>
+          <property name="toolTip"><string>ADS5407 internal sensor register code. The data sheet gives no conversion to °C.</string></property>
+          <property name="text"><string>ADS5407 (raw):</string></property>
          </widget>
         </item>
         <item row="4" column="1">

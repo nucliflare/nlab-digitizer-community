@@ -7,9 +7,16 @@ clients ``iio_mcp3564.c``, ``iio_ad5686r.c`` and ``iio_tmp117.c``:
 * MCP3564(R) channels are selected by their ``label`` attribute and expose
   raw HV feedback and the ADC's internal temperature sensor;
 * TMP117 instances are selected by their device label and expose
-  ``temp.raw`` plus ``temp.scale``. Channel-specific ``cha_temp`` and
-  ``chb_temp`` sensors are preferred but optional; newer boards with only
-  the shared ``HAT_temp`` sensor use that as the digital-temperature source.
+  ``temp.raw`` plus ``temp.scale``. Only the channel's own ``cha_temp`` or
+  ``chb_temp`` probe sensor feeds HV temperature compensation; the shared
+  ``HAT_temp`` board sensor is a board diagnostic, never a substitute.
+
+HV output control follows PetaLinux 48affdb ``hat-hv-control-review-2026-11-26.md``
+and ``user-api.md`` "HAT HV control and scintillation-probe temperature":
+direct mode drives the DAC from the requested voltage without a feedback
+loop; OFF latches before any I/O and commands DAC raw 0; only an explicit ON
+drives the output again. P5.1/P7.1 feed the Hamamatsu modules unswitched
+12 V, so OFF is a zero-output command, not proof of physical discharge.
 
 The legacy IDS service also exposed a SiPM supply. That hardware is no
 longer present, so the corresponding abstract-interface methods deliberately
@@ -18,9 +25,9 @@ do not attempt to alias another DAC/ADC channel.
 Device discovery and all read paths were confirmed live on both channels on
 2026-08-10. The optional channel-temperature topology was confirmed on
 2026-09-14 against 192.168.10.128 (three TMP117s) and 192.168.10.135 plus
-10.7.0.121 (only HAT_temp). DAC writes and software compensation were
-boundary/unit tested only; they were not exercised against live HV hardware
-during implementation.
+10.7.0.121 (only HAT_temp). DAC writes, the OFF latch and software
+compensation were boundary/unit tested only; they were not exercised against
+live HV hardware during implementation.
 """
 
 from __future__ import annotations
@@ -45,6 +52,8 @@ _XADC_DEVICE_NAME = "xadc"
 _CLOCK_DEVICE_NAME = "ltc6951"
 
 _HV_FEEDBACK_LABELS = ("CHA_HV_get_Vout", "CHB_HV_get_Vout")
+# Scintillation-probe TMP117s (DT labels; probe I2C at P10/P11 through mux
+# channels 3/5 per PetaLinux hat-hv-control-review-2026-11-26.md).
 _TMP_LABELS = ("cha_temp", "chb_temp")
 _GLOBAL_TMP_LABEL = "HAT_temp"
 
@@ -68,10 +77,18 @@ _SIPM_UNSUPPORTED = (
     "IIO IDS backend: SiPM voltage-control hardware is not present; no "
     "AD5686R/MCP3564/TMP117 attribute is a valid replacement"
 )
-_COMPENSATION_MODE_UNSUPPORTED = (
-    "IIO IDS backend: HV temperature-compensation mode 3 has no documented "
-    "sensor mapping in the legacy interface or the three IIO clients"
-)
+# 0 = disabled, 1 = the channel's probe TMP117. The former analog mode read
+# the MCP3564's internal die sensor, not a probe; it and mode 3 are removed.
+HV_COMPENSATION_MODES = (0, 1)
+
+
+def _compensation_mode_error(mode: int) -> ValueError:
+    return ValueError(
+        f"HV temperature-compensation mode {mode} is not supported: 0 disables "
+        "compensation and 1 uses the channel's probe TMP117 (cha_temp/chb_temp). "
+        "The former analog mode read the MCP3564 die temperature, not the probe, "
+        "and was removed with mode 3."
+    )
 
 
 class IIOIDSUnavailableError(RuntimeError):
@@ -207,23 +224,14 @@ def _discover_devices(
             f"voltage{dac_channel}"
         )
 
-    # Live audit on 2026-09-14: 192.168.10.128 exposes cha_temp/chb_temp and
-    # HAT_temp, while 192.168.10.135 and 10.7.0.121 expose only HAT_temp.
-    # The HV DAC and ADC paths are complete on all three boards, so a missing
-    # per-channel thermometer must not suppress the entire PSU backend.
-    preferred_temp_label = _TMP_LABELS[channel]
-    digital_temp = _find_labelled_device(
-        context, _TMP_DEVICE_NAME, preferred_temp_label,
-    )
-    digital_temp_label: str | None = preferred_temp_label
-    if digital_temp is None:
-        digital_temp = _find_labelled_device(
-            context, _TMP_DEVICE_NAME, _GLOBAL_TMP_LABEL,
-        )
-        digital_temp_label = _GLOBAL_TMP_LABEL if digital_temp is not None else None
-    digital_temp_input = digital_temp.find_channel("temp") if digital_temp is not None else None
-    if digital_temp_input is None:
-        digital_temp_label = None
+    # Live audits: 192.168.10.128 exposes cha_temp/chb_temp and HAT_temp,
+    # while .134 (2026-11-27), .135 and 10.7.0.121 expose only HAT_temp. A
+    # missing probe sensor leaves direct HV control available but makes probe
+    # compensation unavailable; the board sensor measures something else.
+    probe_label = _TMP_LABELS[channel]
+    probe = _find_labelled_device(context, _TMP_DEVICE_NAME, probe_label)
+    digital_temp_input = probe.find_channel("temp") if probe is not None else None
+    digital_temp_label = probe_label if digital_temp_input is not None else None
 
     ads = _find_device(context, _ADS_DEVICE_NAME)
     ads_temp_input = ads.find_channel("temp") if ads is not None else None
@@ -309,7 +317,8 @@ class IIOIDSBackend(IDSBackend):
         # driver-defined module-presence flag. Transport errors still propagate.
         try:
             self._read_hv_feedback(self._devices)
-            self._nominal_hv_voltage = self._read_dac_voltage(self._devices)
+            initial_dac_raw = int(self._devices.hv_output.attrs["raw"].value)
+            dac_scale_mv = self._scales.get(self._devices.hv_output)
         except OSError as exc:
             if exc.errno not in {errno.EINVAL, errno.EIO, errno.ENODEV, errno.ENXIO}:
                 raise
@@ -339,23 +348,23 @@ class IIOIDSBackend(IDSBackend):
         self._hv_compens_tref = 20.0
         self._hv_compens_mode = 0
         self._temp_digital_mode = 0
+        # Connecting preserves the supply's state: a nonzero DAC code is a
+        # running output whose voltage becomes the setpoint; code 0 is OFF.
+        # Nothing is written until an explicit setting, ON or OFF.
+        self._hv_output_enabled = initial_dac_raw > _DAC_MIN_RAW
+        self._nominal_hv_voltage = (
+            initial_dac_raw * dac_scale_mv * self._hv_gain_v_per_mv
+        )
         self._compensated_hv_voltage = self._nominal_hv_voltage
-        # Last DAC code this backend wrote; None forces the first refresh.
-        self._last_dac_raw: int | None = None
+        # Last DAC code written or read back; None forces the next refresh.
+        self._last_dac_raw: int | None = initial_dac_raw
 
-        digital_temp_label = self._devices.digital_temp_label
-        if digital_temp_label == _GLOBAL_TMP_LABEL:
-            log.warning(
-                "IIO IDS backend ch%d: no %s TMP117; using shared %s sensor",
+        if self._devices.digital_temp_label is None:
+            log.info(
+                "IIO IDS backend ch%d: no %s probe TMP117; HV probe-temperature "
+                "compensation is unavailable, direct HV control remains available",
                 channel,
                 _TMP_LABELS[channel],
-                _GLOBAL_TMP_LABEL,
-            )
-        elif digital_temp_label is None:
-            log.warning(
-                "IIO IDS backend ch%d: no channel or shared TMP117; digital "
-                "temperature is unavailable but HV control remains available",
-                channel,
             )
 
         log.info(
@@ -373,11 +382,6 @@ class IIOIDSBackend(IDSBackend):
         log.info("IIO IDS backend: closing ch%d", self._ch)
 
     # ---- scaled IIO helpers ----
-
-    def _read_dac_voltage(self, devices: _IDSDevices) -> float:
-        raw = int(devices.hv_output.attrs["raw"].value)
-        scale_mv = self._scales.get(devices.hv_output)
-        return raw * scale_mv * self._hv_gain_v_per_mv
 
     def _write_dac_voltage(
         self, devices: _IDSDevices, voltage: float, *, force: bool = True
@@ -412,6 +416,7 @@ class IIOIDSBackend(IDSBackend):
         return raw * scale_millidegrees / 1000.0
 
     def _read_analog_temperature(self, devices: _IDSDevices) -> float:
+        """MCP3564 die temperature: a converter diagnostic, not a probe sensor."""
         raw = int(devices.adc_temperature.attrs["raw"].value)
         scale_mv = self._scales.get(devices.adc)
         sensor_mv = raw * scale_mv
@@ -429,21 +434,30 @@ class IIOIDSBackend(IDSBackend):
         # integer temperature as temp.raw and no scale attribute.
         return float(devices.ads_temp_input.attrs["raw"].value)
 
+    def _probe_sensor_error(self) -> RuntimeError:
+        return RuntimeError(
+            f"IIO IDS backend ch{self._ch}: HV probe-temperature compensation "
+            f"requires the {_TMP_LABELS[self._ch]} TMP117 probe sensor, which "
+            "this board does not expose"
+        )
+
     def _temperature_for_compensation(self, devices: _IDSDevices) -> float | None:
         if self._hv_compens_mode == 0:
             return None
-        if self._hv_compens_mode == 1:
-            if devices.digital_temp_input is None:
-                raise RuntimeError(
-                    "IIO IDS backend: digital HV temperature compensation "
-                    "requires a channel-specific or HAT_temp TMP117 sensor"
-                )
-            return self._read_digital_temperature(devices)
-        if self._hv_compens_mode == 2:
-            return self._read_analog_temperature(devices)
-        raise NotImplementedError(_COMPENSATION_MODE_UNSUPPORTED)
+        if devices.digital_temp_input is None:
+            raise self._probe_sensor_error()
+        # A failed probe read raises here, before any DAC write: a missing
+        # measurement never produces a new correction.
+        return self._read_digital_temperature(devices)
 
     def _apply_compensation(self, devices: _IDSDevices, *, force: bool = True) -> float:
+        """Drive the compensated setpoint while the output is ON.
+
+        Callers hold ``_state_lock``, so a poll or a parameter edit racing an
+        OFF either completes before it or sees the latch and writes nothing.
+        """
+        if not self._hv_output_enabled:
+            return self._compensated_hv_voltage
         temperature = self._temperature_for_compensation(devices)
         target = self._nominal_hv_voltage
         if temperature is not None:
@@ -452,6 +466,17 @@ class IIOIDSBackend(IDSBackend):
             )
         self._compensated_hv_voltage = self._write_dac_voltage(devices, target, force=force)
         return self._compensated_hv_voltage
+
+    def _set_and_apply(self, name: str, value: float) -> None:
+        """Store one control value; restore it when it cannot be applied."""
+        with self._state_lock:
+            previous = getattr(self, name)
+            setattr(self, name, value)
+            try:
+                self._apply_compensation(self._devices)
+            except Exception:
+                setattr(self, name, previous)
+                raise
 
     # ---- versions ----
 
@@ -578,9 +603,43 @@ class IIOIDSBackend(IDSBackend):
     # ---- HV bias supply ----
 
     def set_hv_voltage(self, val: float) -> None:
+        voltage = float(val)
+        if not _HV_MIN_VOLTAGE <= voltage <= _HV_MAX_VOLTAGE:
+            raise ValueError(
+                f"HV setpoint {voltage:g} V is outside "
+                f"{_HV_MIN_VOLTAGE:g}..{_HV_MAX_VOLTAGE:g} V"
+            )
+        self._set_and_apply("_nominal_hv_voltage", voltage)
+
+    def get_hv_voltage_setpoint(self) -> float:
         with self._state_lock:
-            self._nominal_hv_voltage = float(val)
-            self._apply_compensation(self._devices)
+            return self._nominal_hv_voltage
+
+    def set_hv_output_enabled(self, enabled: bool) -> None:
+        with self._state_lock:
+            if enabled:
+                self._hv_output_enabled = True
+                try:
+                    self._apply_compensation(self._devices)
+                except Exception:
+                    self._hv_output_enabled = False
+                    raise
+                log.info(
+                    "IIO IDS backend ch%d: HV output ON at %.1f V",
+                    self._ch, self._compensated_hv_voltage,
+                )
+                return
+            # Latch first: no temperature read, and a failed zero write
+            # still leaves every later poll/edit unable to drive the output.
+            self._hv_output_enabled = False
+            self._last_dac_raw = None
+            self._write_dac_voltage(self._devices, 0.0)
+            self._compensated_hv_voltage = 0.0
+            log.info("IIO IDS backend ch%d: HV output OFF (DAC raw 0)", self._ch)
+
+    def get_hv_output_enabled(self) -> bool:
+        with self._state_lock:
+            return self._hv_output_enabled
 
     def get_hv_adc_voltage(self) -> float:
         with self._monitor_lock:
@@ -589,26 +648,23 @@ class IIOIDSBackend(IDSBackend):
     # ---- software HV temperature compensation ----
 
     def set_hv_compens_ct(self, val: float) -> None:
-        with self._state_lock:
-            self._hv_compens_ct = float(val)
-            self._apply_compensation(self._devices)
+        self._set_and_apply("_hv_compens_ct", float(val))
 
     def set_hv_compens_tref(self, val: float) -> None:
-        with self._state_lock:
-            self._hv_compens_tref = float(val)
-            self._apply_compensation(self._devices)
+        self._set_and_apply("_hv_compens_tref", float(val))
 
     def set_hv_compens_mode(self, val: int) -> None:
-        if val not in (0, 1, 2):
-            raise NotImplementedError(_COMPENSATION_MODE_UNSUPPORTED)
-        with self._state_lock:
-            self._hv_compens_mode = int(val)
-            self._apply_compensation(self._devices)
+        if val not in HV_COMPENSATION_MODES:
+            raise _compensation_mode_error(val)
+        if val == 1 and self._devices.digital_temp_input is None:
+            raise self._probe_sensor_error()
+        self._set_and_apply("_hv_compens_mode", int(val))
 
     def get_hv_compens_output(self) -> float:
         # The IIO drivers expose no autonomous compensation register. Refresh
         # and apply the software correction during the PSU worker's normal
-        # polling cycle, using its dedicated context.
+        # polling cycle, using its dedicated context. Nothing is written
+        # while the output is OFF.
         with self._state_lock, self._monitor_lock:
             return self._apply_compensation(self._monitor_devices, force=False)
 
@@ -628,13 +684,9 @@ class IIOIDSBackend(IDSBackend):
 
     def get_temp_digital_status(self) -> int:
         # iio_tmp117.c exposes no communication-status attribute. Presence
-        # of a usable labelled temp channel is the only available status.
+        # of the channel's probe sensor is the only available status.
         return int(self._monitor_devices.digital_temp_input is not None)
 
     def get_temp_digital(self) -> float:
         with self._monitor_lock:
             return self._read_digital_temperature(self._monitor_devices)
-
-    def get_safe_shutdown_voltage(self) -> float:
-        """Return the IIO DAC's real off state for HVSupply.safe_shutdown()."""
-        return 0.0

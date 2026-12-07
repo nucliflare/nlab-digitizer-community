@@ -174,16 +174,25 @@ def test_labelled_discovery_and_scaled_readback(backend: IIOIDSBackend) -> None:
     assert backend.get_ads_temp_for_correction() == pytest.approx(71.0)
 
 
-def test_channel_tmp117_is_optional_and_hat_sensor_is_shared(
+def test_board_sensor_never_replaces_the_missing_probe_sensor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(iio, "Context", lambda uri: _without_channel_temperatures())
 
     backend = IIOIDSBackend(1, "ip:test")
 
-    assert backend._devices.digital_temp_label == "HAT_temp"
-    assert backend.get_temp_digital_status() == 1
-    assert backend.get_temp_digital() == pytest.approx(46.875)
+    # HAT_temp measures the board, not the scintillation probe.
+    assert backend._devices.digital_temp_label is None
+    assert backend.get_temp_digital_status() == 0
+    assert math.isnan(backend.get_temp_digital())
+    dac = backend._devices.hv_output.attrs["raw"]
+    with pytest.raises(RuntimeError, match="requires the chb_temp TMP117"):
+        backend.set_hv_compens_mode(1)
+    assert backend._hv_compens_mode == 0
+    assert dac.value == "2500"
+    # Direct HV control stays available.
+    backend.set_hv_voltage(200.0)
+    assert dac.value == "10000"
 
 
 def test_psu_remains_available_without_any_tmp117(
@@ -196,7 +205,7 @@ def test_psu_remains_available_without_any_tmp117(
     assert backend.get_temp_digital_status() == 0
     assert math.isnan(backend.get_temp_digital())
     assert backend.get_hv_adc_voltage() == pytest.approx(50.0)
-    with pytest.raises(RuntimeError, match="requires.*TMP117"):
+    with pytest.raises(RuntimeError, match="requires the cha_temp TMP117"):
         backend.set_hv_compens_mode(1)
 
 
@@ -213,6 +222,15 @@ def test_global_diagnostics_use_dedicated_context_and_physical_units(
     assert readings["ref_ok"].healthy is True
     assert readings["pll_unlock"].healthy is True
     assert readings["rail_vccint"].value == pytest.approx(0.98291015625)
+
+
+@pytest.mark.parametrize("voltage", [-0.1, 1250.1])
+def test_backend_rejects_hv_setpoints_outside_zero_to_1250(
+    backend: IIOIDSBackend, voltage: float,
+) -> None:
+    with pytest.raises(ValueError, match="outside 0..1250 V"):
+        backend.set_hv_voltage(voltage)
+    assert backend.get_hv_voltage_setpoint() == pytest.approx(50.0)
 
 
 def test_hv_setpoint_uses_channel_dac_scale(backend: IIOIDSBackend) -> None:
@@ -283,11 +301,18 @@ def test_removed_sipm_is_unavailable(backend: IIOIDSBackend) -> None:
         backend.set_sipm_voltage(50.0)
 
 
-def test_undocumented_compensation_mode_is_not_guessed(
-    backend: IIOIDSBackend,
+@pytest.mark.parametrize("mode", [2, 3])
+def test_removed_compensation_modes_are_rejected_before_any_write(
+    backend: IIOIDSBackend, mode: int,
 ) -> None:
-    with pytest.raises(NotImplementedError, match="mode 3"):
-        backend.set_hv_compens_mode(3)
+    dac = backend._devices.hv_output.attrs["raw"]
+    dac.value = "sentinel"
+
+    with pytest.raises(ValueError, match=f"mode {mode} is not supported"):
+        backend.set_hv_compens_mode(mode)
+
+    assert backend._hv_compens_mode == 0
+    assert dac.value == "sentinel"
 
 
 def test_tmp117_enable_is_compatibility_state_only(backend: IIOIDSBackend) -> None:
@@ -297,13 +322,213 @@ def test_tmp117_enable_is_compatibility_state_only(backend: IIOIDSBackend) -> No
         backend.set_temp_digital_enable(3)
 
 
-def test_iio_safe_shutdown_voltage_is_real_dac_off(backend: IIOIDSBackend) -> None:
-    assert backend.get_safe_shutdown_voltage() == 0.0
+def test_safe_shutdown_latches_off_with_compensation_enabled(backend: IIOIDSBackend) -> None:
     backend.set_hv_voltage(100.0)
+    backend.set_hv_compens_ct(0.1)
+    backend.set_hv_compens_mode(1)
+    assert backend._devices.hv_output.attrs["raw"].value == "5056"
 
     HVSupply(backend).safe_shutdown()
 
+    # Formerly 0 V plus the temperature correction left code 56.
     assert backend._devices.hv_output.attrs["raw"].value == "0"
+    assert not backend.get_hv_output_enabled()
+
+
+class _FailingAttr:
+    """An attribute whose reads and/or writes fail like a lost I2C device."""
+
+    def __init__(self, value: str, *, read_error: bool = False, write_error: bool = False) -> None:
+        self._value = value
+        self._read_error = read_error
+        self._write_error = write_error
+        self.writes: list[str] = []
+
+    @property
+    def value(self) -> str:
+        if self._read_error:
+            raise OSError(errno.EIO, "read failed")
+        return self._value
+
+    @value.setter
+    def value(self, value: str) -> None:
+        if self._write_error:
+            raise OSError(errno.EIO, "write failed")
+        self.writes.append(value)
+        self._value = value
+
+
+def _backend_with_dac(monkeypatch: pytest.MonkeyPatch, raw: int) -> IIOIDSBackend:
+    def context_factory(uri: str) -> _Context:
+        context = _make_context()
+        dac = context.find_device("ad5686r")
+        assert dac is not None
+        output = dac.find_channel("voltage0", True)
+        assert output is not None
+        output.attrs["raw"].value = str(raw)
+        return context
+
+    monkeypatch.setattr(iio, "Context", context_factory)
+    return IIOIDSBackend(0, "ip:test")
+
+
+def test_connecting_preserves_an_off_supply_without_writing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _backend_with_dac(monkeypatch, 0)
+
+    assert not backend.get_hv_output_enabled()
+    assert backend.get_hv_voltage_setpoint() == 0.0
+    # A setpoint is stored while OFF and drives nothing.
+    backend.set_hv_voltage(800.0)
+    assert backend._devices.hv_output.attrs["raw"].value == "0"
+    assert backend.get_hv_compens_output() == 0.0
+    assert backend._monitor_devices.hv_output.attrs["raw"].value == "0"
+
+    backend.set_hv_output_enabled(True)
+    assert backend._devices.hv_output.attrs["raw"].value == "40000"
+    assert backend.get_hv_output_enabled()
+
+
+def test_connecting_preserves_a_running_supply_as_the_setpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _backend_with_dac(monkeypatch, 2500)
+    monitor_dac = backend._monitor_devices.hv_output.attrs["raw"]
+    monitor_dac.value = "sentinel"
+
+    assert backend.get_hv_output_enabled()
+    assert backend.get_hv_voltage_setpoint() == pytest.approx(50.0)
+    # The first poll does not rewrite the code it found.
+    assert backend.get_hv_compens_output() == pytest.approx(50.0)
+    assert monitor_dac.value == "sentinel"
+
+
+def test_off_latch_blocks_polls_and_edits_until_explicit_on(backend: IIOIDSBackend) -> None:
+    backend.set_hv_voltage(100.0)
+    backend.set_hv_compens_ct(0.1)
+    backend.set_hv_compens_mode(1)
+    gui_probe = backend._devices.digital_temp_input
+    monitor_probe = backend._monitor_devices.digital_temp_input
+    assert gui_probe is not None and monitor_probe is not None
+    # OFF reads no temperature: a broken probe cannot delay the shutdown.
+    gui_probe.attrs["raw"] = cast(_Attr, _FailingAttr("4000", read_error=True))
+    monitor_probe.attrs["raw"] = cast(_Attr, _FailingAttr("4000", read_error=True))
+
+    backend.set_hv_output_enabled(False)
+    assert backend._devices.hv_output.attrs["raw"].value == "0"
+
+    monitor_dac = backend._monitor_devices.hv_output.attrs["raw"]
+    monitor_dac.value = "sentinel"
+    assert backend.get_hv_compens_output() == 0.0
+    backend.set_hv_voltage(900.0)
+    backend.set_hv_compens_ct(-0.05)
+    backend.set_hv_compens_tref(25.0)
+    assert monitor_dac.value == "sentinel"
+    assert backend._devices.hv_output.attrs["raw"].value == "0"
+    assert backend.get_hv_voltage_setpoint() == 900.0
+
+    # ON with a failed probe read applies no correction and stays OFF.
+    with pytest.raises(OSError, match="read failed"):
+        backend.set_hv_output_enabled(True)
+    assert not backend.get_hv_output_enabled()
+    assert backend._devices.hv_output.attrs["raw"].value == "0"
+
+    gui_probe.attrs["raw"] = _Attr(4000)
+    backend.set_hv_output_enabled(True)
+    # 900 V - 0.05 V/C * (31.25 - 25) C = 899.6875 V -> code 44984 (899.68 V).
+    assert backend._devices.hv_output.attrs["raw"].value == "44984"
+
+
+def test_failed_zero_write_keeps_the_output_latched_off(backend: IIOIDSBackend) -> None:
+    backend.set_hv_voltage(100.0)
+    failing = _FailingAttr("5000", write_error=True)
+    backend._devices.hv_output.attrs["raw"] = cast(_Attr, failing)
+
+    with pytest.raises(OSError, match="write failed"):
+        backend.set_hv_output_enabled(False)
+
+    assert not backend.get_hv_output_enabled()
+    monitor_dac = backend._monitor_devices.hv_output.attrs["raw"]
+    monitor_dac.value = "sentinel"
+    backend.get_hv_compens_output()
+    backend.set_hv_voltage(500.0)
+    assert monitor_dac.value == "sentinel"
+    assert failing.writes == []
+
+
+def test_failed_probe_read_while_on_keeps_the_previous_correction(
+    backend: IIOIDSBackend,
+) -> None:
+    backend.set_hv_voltage(100.0)
+    backend.set_hv_compens_ct(0.1)
+    backend.set_hv_compens_mode(1)
+    monitor = backend._monitor_devices
+    monitor.hv_output.attrs["raw"].value = "5056"
+    assert monitor.digital_temp_input is not None
+    monitor.digital_temp_input.attrs["raw"] = cast(
+        _Attr, _FailingAttr("4000", read_error=True)
+    )
+
+    with pytest.raises(OSError, match="read failed"):
+        backend.get_hv_compens_output()
+    assert monitor.hv_output.attrs["raw"].value == "5056"
+
+    # An edit that cannot be applied keeps the previous value.
+    gui_probe = backend._devices.digital_temp_input
+    assert gui_probe is not None
+    gui_probe.attrs["raw"] = cast(_Attr, _FailingAttr("4000", read_error=True))
+    with pytest.raises(OSError, match="read failed"):
+        backend.set_hv_compens_ct(0.05)
+    assert backend._hv_compens_ct == 0.1
+
+
+def test_off_waits_for_a_running_poll_and_wins(backend: IIOIDSBackend) -> None:
+    backend.set_hv_voltage(100.0)
+    backend.set_hv_compens_ct(0.1)
+    backend.set_hv_compens_mode(1)
+    writes: list[tuple[str, str]] = []
+    poll_writing = threading.Event()
+    release_poll = threading.Event()
+
+    class _SharedDac:
+        """One physical DAC register seen through both IIO contexts."""
+
+        def __init__(self, owner: str, *, block: bool) -> None:
+            self._owner = owner
+            self._block = block
+
+        @property
+        def value(self) -> str:
+            return writes[-1][1] if writes else "5056"
+
+        @value.setter
+        def value(self, value: str) -> None:
+            if self._block:
+                poll_writing.set()
+                assert release_poll.wait(2)
+            writes.append((self._owner, value))
+
+    backend._devices.hv_output.attrs["raw"] = cast(_Attr, _SharedDac("gui", block=False))
+    backend._monitor_devices.hv_output.attrs["raw"] = cast(
+        _Attr, _SharedDac("poll", block=True)
+    )
+    monitor_probe = backend._monitor_devices.digital_temp_input
+    assert monitor_probe is not None
+    monitor_probe.attrs["raw"].value = "5280"  # 41.25 C: the poll must rewrite
+
+    poll = threading.Thread(target=backend.get_hv_compens_output)
+    poll.start()
+    assert poll_writing.wait(2)
+    off = threading.Thread(target=backend.set_hv_output_enabled, args=(False,))
+    off.start()
+    release_poll.set()
+    poll.join(2)
+    off.join(2)
+
+    assert writes == [("poll", "5106"), ("gui", "0")]
+    backend.get_hv_compens_output()
+    assert writes[-1] == ("gui", "0")
 
 
 def test_factory_can_disable_iio_ids(monkeypatch: pytest.MonkeyPatch) -> None:

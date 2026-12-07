@@ -80,7 +80,7 @@ def test_scope_replay_interlock_still_prevents_writes(scope_view):
 @pytest.mark.parametrize(
     "control,method,text,expected",
     [
-        ("spinHvVoltage", "set_hv_voltage", "0", 100.0),
+        ("spinHvVoltage", "set_hv_voltage", "0", 0.0),
         ("spinHvVoltage", "set_hv_voltage", "9999", 1250.0),
         ("spinSipmVoltage", "set_sipm_voltage", "0", 30.0),
         ("spinSipmVoltage", "set_sipm_voltage", "9999", 70.0),
