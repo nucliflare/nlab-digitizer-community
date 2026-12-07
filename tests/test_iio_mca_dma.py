@@ -385,6 +385,43 @@ def test_mca_buffer_arm_stops_then_selects_eight_kernel_blocks(monkeypatch: Any)
     assert backend._mca_dma_buf is fake_buffer
 
 
+@pytest.mark.parametrize("version", [121, 122])
+def test_mca_arm_accepts_both_supported_lm_revisions(monkeypatch: Any, version: int) -> None:
+    # vdpp-lm-frame.c lm_ip_version_supported() (PetaLinux f84848c): IP122
+    # keeps END at full output and shares IP121's geometry and record bytes.
+    order: list[str] = []
+    backend, lm_frame = _armable_mca_backend(order)
+    lm_frame.attrs["ip_version"].value = str(version)
+    fake_buffer = SimpleNamespace(_buffer=object())
+
+    def allocate(*_args: Any) -> SimpleNamespace:
+        lm_frame.attrs["kernel_buffer_blocks"].value = str(_LM_KERNEL_BUFFER_COUNT)
+        return fake_buffer
+
+    create_buffer = Mock(side_effect=allocate)
+    monkeypatch.setattr(iio, "Buffer", create_buffer)
+
+    backend._create_mca_dma_buffer()
+
+    create_buffer.assert_called_once_with(lm_frame, 1024, False)
+    assert backend._mca_dma_buf is fake_buffer
+
+
+@pytest.mark.parametrize("version", [120, 123])
+def test_mca_arm_rejects_unknown_lm_revision_before_buffer(monkeypatch: Any, version: int) -> None:
+    order: list[str] = []
+    backend, lm_frame = _armable_mca_backend(order)
+    lm_frame.attrs["ip_version"].value = str(version)
+    create_buffer = Mock()
+    monkeypatch.setattr(iio, "Buffer", create_buffer)
+
+    with pytest.raises(RuntimeError, match=rf"ip_version={version}.*expected 121 or 122"):
+        backend._create_mca_dma_buffer()
+
+    create_buffer.assert_not_called()
+    assert backend._mca_dma_buf is None
+
+
 def test_mca_arm_names_rejected_pileup_before_buffer_creation(monkeypatch: Any) -> None:
     # Live 2026-11-25 readback, ch0: 1424 ns window, one pile-up, CC enabled.
     # A driver without pileup_nonfinal_beats_max (PetaLinux cde5fe1) rejects it

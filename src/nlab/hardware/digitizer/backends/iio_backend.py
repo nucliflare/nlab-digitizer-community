@@ -116,7 +116,7 @@ _SYNC_TRIGGER_DEVICE_NAME = "vdpp_sync_trigger"
 # One refill remains one unchanged 16 KiB frame. _LM_EVENT_DTYPE is only the
 # application's selected decoder for the currently deployed producer schema;
 # it is not the kernel/IIO transport ABI.
-# Pulse-processor source tags (HW101, LM IP121, ABI2) for which the
+# Pulse-processor source tags (HW101, LM IP121/122, ABI2) for which the
 # application default decoder is selected. They share one list-mode record
 # layout per PetaLinux source review: SW103024 only widens the local pile-up
 # counter ("event schema, DMA geometry ... remain", mca-pileup-review-
@@ -136,7 +136,12 @@ _SUPPORTED_RECORD_SCHEMAS = (VDPP_ZC_CALC_SCHEMA,)
 _LM_FRAME_RECORDS = 1024
 _LM_RECORD_BYTES = 16
 _LM_FRAME_BYTES = _LM_FRAME_RECORDS * _LM_RECORD_BYTES
-_LM_IP_VERSION = 121
+# vdpp-lm-frame.c lm_ip_version_supported() (PetaLinux f84848c) accepts
+# exactly IP121 (legacy) and IP122. IP122 keeps the END record when its
+# output is full at STOP (L1 fix); geometry, registers and opaque record
+# bytes are unchanged, so both share one transport. Later revisions are
+# rejected, as in the driver.
+_LM_IP_VERSIONS = (121, 122)
 # PetaLinux's reference value is eight blocks (~15 ms at ~530 kcps). Live on
 # v121 ch0 (2026-11-14) a bare reader with no GUI still saw 20-50 ms stalls
 # that emptied the kernel queue (queued_blocks -> 0) and the IP dropped
@@ -223,8 +228,8 @@ _VIEWER_TO_DMA_SETTLE_SECONDS = 0.001
 _DMA_FIRST_REFILL_ENTER_SECONDS = _DMA_CLOSE_JOIN_SECONDS
 
 # mca-architecture.md/user-api.md define one second without a completed
-# block as the conservative end-of-tail boundary because lm_frame v121 has
-# no drained/end-seen status. Unlike the scope's fixed 50 ms close window,
+# block as the conservative end-of-tail boundary because lm_frame IP121 and
+# IP122 have no drained/end-seen status. Unlike the scope's fixed 50 ms close window,
 # this timeout resets after every list-mode block received during drain.
 _LM_CLOSE_INACTIVITY_SECONDS = 1.0
 _LM_CLOSE_POLL_SECONDS = 0.050
@@ -1488,7 +1493,7 @@ class IIODigitizerBackend(DigitizerBackend):
             pp.attrs[name].value = value
 
     def _validate_lm_geometry(self) -> None:
-        """Validate the fixed v121 ABI before creating a DMA buffer.
+        """Validate the fixed IP121/122 ABI before creating a DMA buffer.
 
         The constants are not client preferences: lm_probe() rejects a
         different IP version/frame size and lm_buffer_preenable() rejects
@@ -1505,15 +1510,15 @@ class IIODigitizerBackend(DigitizerBackend):
         version = int(self._lm_attr_get("ip_version"))
         records = int(self._lm_attr_get("frame_records"))
         frame_bytes = int(self._lm_attr_get("frame_bytes"))
-        if (version, records, frame_bytes) != (
-            _LM_IP_VERSION,
+        if version not in _LM_IP_VERSIONS or (records, frame_bytes) != (
             _LM_FRAME_RECORDS,
             _LM_FRAME_BYTES,
         ):
+            supported = " or ".join(str(v) for v in _LM_IP_VERSIONS)
             raise RuntimeError(
                 "unsupported list-mode geometry: "
                 f"ip_version={version}, frame_records={records}, "
-                f"frame_bytes={frame_bytes}; expected {_LM_IP_VERSION}, "
+                f"frame_bytes={frame_bytes}; expected {supported}, "
                 f"{_LM_FRAME_RECORDS}, {_LM_FRAME_BYTES}"
             )
 
@@ -1541,7 +1546,7 @@ class IIODigitizerBackend(DigitizerBackend):
         if len(channels) != 1:
             raise RuntimeError(
                 f"{_LM_FRAME_DEVICE_NAME} exposes {len(channels)} scan "
-                "channels; the current v121 transport requires exactly one "
+                "channels; the current IP121/122 transport requires exactly one "
                 "opaque u8[16] scan element"
             )
         channels[0].enabled = True
@@ -1549,7 +1554,7 @@ class IIODigitizerBackend(DigitizerBackend):
             raise RuntimeError(
                 f"{_LM_FRAME_DEVICE_NAME} scan mask produces "
                 f"{lm_frame.sample_size} bytes per record; "
-                f"v121 requires exactly {_LM_RECORD_BYTES}"
+                f"IP121/122 require exactly {_LM_RECORD_BYTES}"
             )
 
     def _start_mca_reader_then_enable(
@@ -1896,7 +1901,7 @@ class IIODigitizerBackend(DigitizerBackend):
         Payload zeros are never inspected: mca-architecture.md explicitly
         says an exactly full final frame has no padding and real records may
         themselves contain zeros. Only bounded refill inactivity defines
-        the v121 end boundary.
+        the IP121/122 end boundary.
         """
         stop = threading.Event()
         entered = threading.Event()
@@ -3414,14 +3419,17 @@ class IIODigitizerBackend(DigitizerBackend):
         elif (
             identity["pulse_hw_version"] == 101
             and identity["pulse_sw_version"] in _DEFAULT_DECODER_PULSE_SW_VERSIONS
+            and identity["ip_version"] in _LM_IP_VERSIONS
             and (
-                identity["ip_version"], identity["parameter_abi_version"],
-                identity["parameter_units"],
-            ) == (121, 2, "adc_samples")
+                identity["parameter_abi_version"], identity["parameter_units"],
+            ) == (2, "adc_samples")
         ):
             # Preserve the pre-migration application default without treating
             # matching register versions as proof of deployed producer packing.
             # The historical selector key is retained for existing consumers.
+            # The records come from the pulse processor, not the framer: IP122
+            # changed only END retention and keeps the record bytes (PetaLinux
+            # f84848c user-api.md), so it keeps the same unverified default.
             identity["qualified_record_schema"] = VDPP_ZC_CALC_SCHEMA
             identity["firmware_id"] = "unknown"
             identity["decoder_selection"] = (
@@ -3476,7 +3484,7 @@ class IIODigitizerBackend(DigitizerBackend):
         return self._mca_dma_pp is not None and self._lm_frame is not None
 
     def get_lm_ip_version(self) -> int:
-        """vdpp_lm_frame diagnostic extension; expected value is 121."""
+        """vdpp_lm_frame diagnostic extension; supported values are 121 and 122."""
         return int(self._lm_status_attr_get("ip_version"))
 
     def get_lm_frame_records(self) -> int:

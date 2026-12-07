@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **List mode runs on firmware with list-mode IP 122** — PetaLinux `f84848c`
+  adds receiver revision 122, which keeps the end-of-measurement record when
+  its output is full at STOP; .128 and .135 already run it. nlab accepted only
+  121 and refused every list-mode run with "unsupported list-mode geometry".
+  - Revisions 121 and 122 are accepted; any other revision is still refused
+    before a buffer is created.
+  - The default event decoder (HW101 SW103023–SW103025, ABI2) covers both and
+    stays labelled unverified: 122 changes only how the receiver keeps the end
+    record, not the event bytes. Captures record the actual revision.
+
 ## [0.9.10] — 2026-12-07
 
 HV is switched by explicit HV ON / HV OFF and compensates only from the

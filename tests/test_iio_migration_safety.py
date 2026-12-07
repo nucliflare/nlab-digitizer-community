@@ -255,6 +255,18 @@ def test_standard_decoder_needs_no_manual_metadata_and_records_unknown_image(bac
     for tag in ("103022", "103026", "999999"):
         backend._pp.attrs["sw_version"].value = tag
         assert "qualified_record_schema" not in backend.mca_producer_identity()
+    # LM IP122 changes only END retention (PetaLinux f84848c); the records
+    # still come from the same pulse processor. Unknown framers get nothing.
+    backend._pp.attrs["sw_version"].value = "103025"
+    backend._lm_frame.attrs["ip_version"].value = "122"
+    identity = backend.mca_producer_identity()
+    assert identity["ip_version"] == 122
+    assert identity["qualified_record_schema"] == VDPP_ZC_CALC_SCHEMA
+    assert "unverified" in identity["decoder_selection"]
+    for version in ("120", "123"):
+        backend._lm_frame.attrs["ip_version"].value = version
+        assert "qualified_record_schema" not in backend.mca_producer_identity()
+    backend._lm_frame.attrs["ip_version"].value = "121"
     backend._acquisition_profile = AcquisitionProfile(
         dac_output=1, firmware_id="reviewed-image-sha256", record_schema=VDPP_ZC_CALC_SCHEMA)
     identity = backend.mca_producer_identity()
