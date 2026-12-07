@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.11] — 2026-12-07
+
+List mode runs on boards with the new list-mode receiver IP 122 (.128 and
+.135), the MCA Window length follows the driver's 32 ns minimum, and a
+timed-out HV converter disables only that channel's Power Supply panel
+instead of the whole connection.
+
 ### Changed
 
 - **MCA Window length starts at 32 ns** — drivers since PetaLinux `a866a13`
