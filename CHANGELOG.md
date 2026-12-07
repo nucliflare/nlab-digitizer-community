@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.10] — 2026-12-07
+
+HV is switched by explicit HV ON / HV OFF and compensates only from the
+probe sensor, the MCA temperature correction is on by default with a
+measured coefficient, N42 files follow the N42.42 channel convention and
+keep their units, coincidence exports keep the identity and status of their
+run, and list-mode captures record the driver's record-schema declaration.
+
 ### Changed
 
 - **HV output is switched by explicit HV ON / HV OFF** (PetaLinux `48affdb`,
