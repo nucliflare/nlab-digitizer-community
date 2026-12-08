@@ -109,8 +109,11 @@ def test_periodic_sums_are_analysed_in_the_gui_process(monkeypatch: Any) -> None
         None, ready=lambda: ready.append(None),
     )))
     worker.start()
+    # The first packet is processed alone and signals ready. The rest form a
+    # partial batch that completes with a later packet or the STOP drain; the
+    # fake sends nothing more until STOP, as hardware never would mid-session.
     deadline = time.monotonic() + 20
-    while capture.analysis.packet_count < 12 and time.monotonic() < deadline:
+    while not ready and time.monotonic() < deadline:
         time.sleep(0.02)
     capture.request_stop()
     worker.join(20)

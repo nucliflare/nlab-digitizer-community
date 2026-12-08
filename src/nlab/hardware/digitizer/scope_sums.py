@@ -39,8 +39,17 @@ if TYPE_CHECKING:
 
 MASK64 = (1 << 64) - 1
 MAGICS = {0x31534D5553504456: 123, 0x32534D5553504456: 124}
+_MAGIC_BY_VERSION = {version: magic for magic, version in MAGICS.items()}
 # Newest windows kept for the live plot (about 16 packets).
 _DISPLAY_POINTS = 8192
+# The capture reader decodes, analyses and records packets in batches of up
+# to one batched iiod READBUF (64 frames). One packet at a time cost about
+# 103 us of reader CPU per packet on the bench PC (nlab #8), which capped a
+# channel near 6900 packets/s. A partial batch is processed once its first
+# packet is _SUM_BATCH_SECONDS old, checked as packets arrive, so long windows
+# do not hold back the live display.
+_SUM_BATCH_PACKETS = 64
+_SUM_BATCH_SECONDS = 0.02
 
 
 class ScopeSumSnapshot(TypedDict):
@@ -212,6 +221,100 @@ def decode_sum_packet(raw: bytes, geometry: ScopeSumGeometry | None = None) -> S
         sums,
         owned,
     )
+
+
+def decode_sum_packets(
+    raws: Sequence[bytes], geometry: ScopeSumGeometry,
+) -> tuple[list[ScopeSumPacket], ValueError | None]:
+    """Decode consecutive packets of the armed *geometry* in vectorised passes.
+
+    Returns the packets before the first one decode_sum_packet() rejects and
+    the ValueError it raises for that packet (None if every packet is valid),
+    so a batch reports the same first bad packet and message as one-by-one
+    decoding. decode_sum_packet() stays the authoritative validator: a packet
+    the vectorised checks reject is decoded again by it, and accepted if it
+    passes.
+    """
+    packets: list[ScopeSumPacket] = []
+    while len(packets) < len(raws):
+        packets += _decode_valid_run(raws, len(packets), geometry)
+        if len(packets) == len(raws):
+            break
+        try:
+            packets.append(decode_sum_packet(raws[len(packets)], geometry))
+        except ValueError as exc:
+            return packets, exc.with_traceback(None)
+    return packets, None
+
+
+def _decode_valid_run(
+    raws: Sequence[bytes], start: int, geometry: ScopeSumGeometry,
+) -> list[ScopeSumPacket]:
+    """Packets from raws[start] up to the first that fails a vectorised check.
+
+    Every check matches one in decode_sum_packet() for a packet of *geometry*.
+    """
+    stop = start
+    while stop < len(raws) and len(raws[stop]) == 4096:
+        stop += 1
+    k = stop - start
+    if not k:
+        return []
+    words = np.frombuffer(b"".join(raws[start:stop]), dtype="<u8").reshape(k, 512)
+    first, magic, config, state = words[:, 0], words[:, 1], words[:, 2], words[:, 3]
+    n, gap = geometry.frame_samples, geometry.gap_cycles
+    capacity = 508 if geometry.ip_version == 124 else 254
+    count = (config >> np.uint64(48)).astype(np.int64)
+    ok = (
+        (magic == np.uint64(_MAGIC_BY_VERSION[geometry.ip_version]))
+        & ((config & np.uint64(0xFFFF_FFFF_FFFF)) == np.uint64(gap << 32 | n))
+        & (count >= 1)
+        & (count <= capacity)
+        & ((count == capacity) | (state >> np.uint64(63)).astype(bool))
+    )
+    body = words[:, 4:]
+    full_scale = np.uint64(n * 65535)
+    interval = np.uint64(geometry.interval_ticks)
+    timestamps: npt.NDArray[np.uint64]
+    sums: npt.NDArray[np.uint64]
+    if geometry.ip_version == 124:
+        valid = np.arange(508) < count[:, None]
+        last = body[np.arange(k), np.clip(count - 1, 0, 507)]
+        # Valid sums are within N * full scale; padding repeats the last one.
+        ok &= np.where(valid, body <= full_scale, body == last[:, None]).all(axis=1)
+        sums = body
+        # Generated on the interval grid (wrapping modulo 2**64), so every
+        # step equals the interval and needs no monotonic/grid check.
+        timestamps = first[:, None] + np.arange(508, dtype=np.uint64) * interval
+        timestamps.flags.writeable = False
+    else:
+        valid = np.arange(254) < count[:, None]
+        pairs = body.reshape(k, 254, 2)
+        timestamps, sums = pairs[:, :, 0], pairs[:, :, 1]
+        steps = timestamps[:, 1:] - timestamps[:, :-1]  # wraps like & MASK64
+        bad_step = (steps == 0) | (steps >= np.uint64(1 << 63)) | (steps % interval != 0)
+        ok &= (
+            (timestamps[:, 0] == first)
+            & ((body == 0) | (np.arange(508) < 2 * count[:, None])).all(axis=1)
+            & ((sums <= full_scale) | ~valid).all(axis=1)
+            & ~(bad_step & valid[:, 1:]).any(axis=1)
+        )
+    good = k if ok.all() else int(np.argmin(ok))
+    counts, states = count[:good].tolist(), state[:good].tolist()
+    return [
+        ScopeSumPacket(
+            geometry.ip_version,
+            states[i] & 0xFFFFFFFF,
+            n,
+            gap,
+            (states[i] >> 32) & 0x7FFFFFFF,
+            bool(states[i] >> 63),
+            timestamps[i, : counts[i]],
+            sums[i, : counts[i]],
+            bytes(raws[start + i]),
+        )
+        for i in range(good)
+    ]
 
 
 class ScopeSumContinuity:
@@ -476,12 +579,16 @@ class ScopeSumRecorder:
             raise RuntimeError(self._error)
 
     def append(self, packet: ScopeSumPacket) -> None:
+        self.append_many((packet,))
+
+    def append_many(self, packets: Sequence[ScopeSumPacket]) -> None:
         if self._error:
             raise RuntimeError(self._error)
         if self._closing.is_set():
             raise RuntimeError("Scope sum recorder is closed")
         try:
-            self._queue.put_nowait(packet)
+            for packet in packets:
+                self._queue.put_nowait(packet)
         except Full:
             raise RuntimeError(
                 f"{self._label} recording queue is full; storage cannot keep up. "
@@ -789,42 +896,62 @@ class ScopeSumCapture:
                 )
                 writer = ScopeSumRecorder(path, metadata, overwrite=overwrite)
             deadline = None
+            pending: list[bytes] = []
+            batch_started = 0.0
             self._started = True
-            while True:
-                if self._stop.is_set() and deadline is None:
-                    if self.analysis.packet_count == 0:
-                        break  # Never arm a new buffer after cancellation.
-                    self.backend.stop_scope_sum_from_reader()
-                    deadline = time.monotonic() + 5.0
-                if deadline is not None and time.monotonic() > deadline:
-                    raise TimeoutError("Periodic-sum tail drain exceeded five seconds")
-                try:
-                    raw = self.backend.read_dma_raw_frame()
-                except OSError as exc:
-                    if self._stop.is_set() and exc.errno == errno.ECANCELED:
-                        break
-                    if self._stop.is_set() and exc.errno == errno.ETIMEDOUT:
-                        status, missed = self.backend.scope_sum_status()
-                        if status & (2 | 8):
-                            raise RuntimeError(
-                                f"Sum tail did not finish: status=0x{status:x}"
-                            ) from None
-                        if writer is not None:
-                            # Snapshot after drain, on the DMA context's owner
-                            # thread. Never add control RPCs to the running reader.
-                            runtime_metadata = self.backend.get_scope_dma_runtime_metadata()
-                        complete = True
-                        break
-                    raise
-                packet = decode_sum_packet(raw, geometry)
-                self.analysis.append(packet)
-                if writer is not None:
-                    writer.append(packet)
-                if ready is not None:
-                    ready()
-                    ready = None
-                if max_packets is not None and self.analysis.packet_count >= max_packets:
-                    self._stop.set()
+            try:
+                while True:
+                    if self._stop.is_set() and deadline is None:
+                        if self.analysis.packet_count == 0:
+                            break  # Never arm a new buffer after cancellation.
+                        self.backend.stop_scope_sum_from_reader()
+                        deadline = time.monotonic() + 5.0
+                    if deadline is not None and time.monotonic() > deadline:
+                        raise TimeoutError("Periodic-sum tail drain exceeded five seconds")
+                    try:
+                        raw = self.backend.read_dma_raw_frame()
+                    except OSError as exc:
+                        if self._stop.is_set() and exc.errno == errno.ECANCELED:
+                            break
+                        if self._stop.is_set() and exc.errno == errno.ETIMEDOUT:
+                            status, missed = self.backend.scope_sum_status()
+                            if status & (2 | 8):
+                                raise RuntimeError(
+                                    f"Sum tail did not finish: status=0x{status:x}"
+                                ) from None
+                            if writer is not None:
+                                # Snapshot after drain, on the DMA context's owner
+                                # thread. Never add control RPCs to the running reader.
+                                runtime_metadata = self.backend.get_scope_dma_runtime_metadata()
+                            complete = True
+                            break
+                        raise
+                    pending.append(raw)
+                    now = time.monotonic()
+                    if len(pending) == 1:
+                        batch_started = now
+                    if (
+                        len(pending) >= _SUM_BATCH_PACKETS
+                        or now - batch_started >= _SUM_BATCH_SECONDS
+                        # The session's first packet is processed alone so
+                        # ready() still follows the first recorded packet.
+                        or self.analysis.packet_count == 0
+                        or (
+                            max_packets is not None
+                            and self.analysis.packet_count + len(pending) >= max_packets
+                        )
+                    ):
+                        self._accept_batch(pending, geometry, writer)
+                        if ready is not None:
+                            ready()
+                            ready = None
+                        if max_packets is not None and self.analysis.packet_count >= max_packets:
+                            self._stop.set()
+            finally:
+                # Packets read before a read error, a timeout or the end of
+                # the tail are processed before cleanup. An error in them
+                # happened first, so it replaces the one in flight.
+                self._accept_batch(pending, geometry, writer)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         finally:
@@ -848,6 +975,34 @@ class ScopeSumCapture:
         if error:
             raise RuntimeError(error)
         return self.analysis.snapshot() | {"complete": complete, "final_missed_windows": missed}
+
+    def _accept_batch(
+        self,
+        raws: list[bytes],
+        geometry: ScopeSumGeometry,
+        writer: ScopeSumRecorder | None,
+    ) -> None:
+        """Decode, analyse and record *raws* in order, then empty the list.
+
+        As with one packet at a time, the packets before the first invalid
+        packet or continuity error are analysed and recorded, then that error
+        is raised.
+        """
+        if not raws:
+            return
+        packets, error = decode_sum_packets(raws, geometry)
+        raws.clear()
+        accepted = len(packets)
+        try:
+            self.analysis.append_many(packets)
+        except Exception:
+            accepted = self.analysis.continuity.accepted
+            raise
+        finally:
+            if writer is not None and accepted:
+                writer.append_many(packets[:accepted])
+        if error is not None:
+            raise error
 
     def _run_in_reader_process(
         self,

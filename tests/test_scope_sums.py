@@ -2,8 +2,10 @@
 
 import errno
 import json
+import random
 import struct
 import threading
+from types import SimpleNamespace
 
 import h5py
 import pytest
@@ -18,6 +20,7 @@ from nlab.hardware.digitizer.scope_sums import (
     ScopeSumRecorder,
     ScopeSumWriter,
     decode_sum_packet,
+    decode_sum_packets,
     read_sum_capture,
 )
 
@@ -586,3 +589,206 @@ def test_batch_analysis_equals_per_packet_analysis_and_keeps_error_prefix():
         analysis.append_many(broken)
     assert analysis.packet_count == 3
     assert analysis.window_count == 3 * 508
+
+
+def _one_by_one(raws, geometry):
+    packets = []
+    for raw in raws:
+        try:
+            packets.append(decode_sum_packet(raw, geometry))
+        except ValueError as exc:
+            return packets, exc
+    return packets, None
+
+
+def _assert_batch_decodes_like_one_by_one(raws, geometry):
+    expected, expected_error = _one_by_one(raws, geometry)
+    packets, error = decode_sum_packets(raws, geometry)
+    assert packets == expected
+    assert repr(error) == repr(expected_error)
+    for item in packets:
+        assert not item.timestamps.flags.writeable and not item.sums.flags.writeable
+
+
+def _valid_batch(version, count=5, first=(1 << 60) + 7, total=16 * 30000):
+    capacity = 508 if version == 124 else 254
+    return [
+        packet(version, first=(first + i * capacity * 7) & MASK64, sequence=i, total=total)
+        for i in range(count)
+    ]
+
+
+def _faulty(version, fault):
+    capacity = 508 if version == 124 else 254
+    raw = bytearray(_valid_batch(version)[2])
+    words = (32 + 8 * 5, 32 + 8 * 4) if version == 124 else (32 + 16 * 5, 32 + 16 * 4)
+    if fault == "length":
+        return bytes(raw[:-1])
+    if fault == "magic":
+        raw[8] ^= 1
+    elif fault == "other ABI":
+        struct.pack_into("<Q", raw, 8, 0x31534D5553504456 if version == 124 else 0x32534D5553504456)
+    elif fault == "window":
+        struct.pack_into("<I", raw, 16, 20)
+    elif fault == "invalid window":
+        struct.pack_into("<I", raw, 16, 18)
+    elif fault == "gap":
+        struct.pack_into("<H", raw, 20, 4)
+    elif fault == "count 0":
+        struct.pack_into("<H", raw, 22, 0)
+        raw[31] |= 0x80
+    elif fault == "count over capacity":
+        struct.pack_into("<H", raw, 22, capacity + 1)
+        raw[31] |= 0x80
+    elif fault == "partial without STOP":
+        struct.pack_into("<H", raw, 22, 3)
+    elif fault == "partial with STOP":  # valid
+        return packet(version, first=(1 << 60) + 7 + 2 * capacity * 7, sequence=2,
+                      count=3, stopped=True, total=16 * 30000)
+    elif fault == "padding":
+        raw = bytearray(packet(version, count=3, stopped=True, total=16 * 30000))
+        raw[-1] = 1
+    elif fault == "sum over full scale":
+        struct.pack_into("<Q", raw, words[0] + (8 if version == 123 else 0), 16 * 65535 + 1)
+    elif fault == "sum at full scale":  # valid
+        struct.pack_into("<Q", raw, words[0] + (8 if version == 123 else 0), 16 * 65535)
+    elif version == 123 and fault == "header timestamp":
+        struct.pack_into("<Q", raw, 0, struct.unpack_from("<Q", raw, 0)[0] + 7)
+    elif version == 123 and fault == "zero step":
+        struct.pack_into("<Q", raw, words[0], struct.unpack_from("<Q", raw, words[1])[0])
+    elif version == 123 and fault == "off-grid step":
+        struct.pack_into("<Q", raw, words[0], struct.unpack_from("<Q", raw, words[0])[0] + 1)
+    elif version == 123 and fault == "backward step":
+        struct.pack_into("<Q", raw, words[0], struct.unpack_from("<Q", raw, words[1])[0] - 7)
+    else:
+        pytest.skip("IP123 only")
+    return bytes(raw)
+
+
+_FAULTS = [
+    "length", "magic", "other ABI", "window", "invalid window", "gap", "count 0",
+    "count over capacity", "partial without STOP", "partial with STOP", "padding",
+    "sum over full scale", "sum at full scale", "header timestamp", "zero step",
+    "off-grid step", "backward step",
+]
+
+
+@pytest.mark.parametrize("version", [123, 124])
+@pytest.mark.parametrize("fault", _FAULTS)
+def test_batch_decoder_reports_the_first_bad_packet_like_one_by_one(version, fault):
+    raws = _valid_batch(version)
+    raws[2] = _faulty(version, fault)
+    raws[4] = raws[4][:8] + bytes(8) + raws[4][16:]  # a later bad packet is not reported
+    _assert_batch_decodes_like_one_by_one(raws, ScopeSumGeometry(16, version, 3))
+
+
+@pytest.mark.parametrize("version", [123, 124])
+def test_batch_decoder_matches_one_by_one_on_random_corruption(version):
+    rng = random.Random(version)
+    geometry = ScopeSumGeometry(16, version, 3)
+    for _ in range(400):
+        raws = [bytearray(raw) for raw in _valid_batch(
+            version, count=4, first=rng.choice([10, MASK64 - 600]),
+            total=16 * rng.choice([0, 30000, 65535]),
+        )]
+        for _ in range(rng.randint(1, 3)):
+            item = rng.choice(raws)
+            offset = rng.randrange(32) if rng.random() < 0.5 else rng.randrange(4096)
+            item[offset] ^= rng.randrange(1, 256)
+        _assert_batch_decodes_like_one_by_one([bytes(raw) for raw in raws], geometry)
+
+
+@pytest.mark.parametrize("version", [123, 124])
+def test_valid_batches_never_fall_back_to_the_packet_decoder(version, monkeypatch):
+    calls = []
+    monkeypatch.setattr(scope_sums, "decode_sum_packet", lambda *args: calls.append(args))
+    capacity = 508 if version == 124 else 254
+    raws = _valid_batch(version, count=3, first=MASK64 - 100)  # wraps in packet 0
+    raws.append(packet(version, first=(MASK64 - 100 + 3 * capacity * 7) & MASK64,
+                       sequence=3, count=2, stopped=True, total=16 * 65535))
+    packets, error = decode_sum_packets(raws, ScopeSumGeometry(16, version, 3))
+    assert error is None and not calls
+    assert [item.raw for item in packets] == raws
+    assert packets[0].timestamps[-1] < packets[0].timestamps[0]  # the wrap happened
+    assert [item.timestamps.size for item in packets] == [capacity] * 3 + [2]
+    assert packets[-1].stop_flush and packets[-1].sequence == 3
+
+
+class _BatchLog(ScopeSumAnalysis):
+    def __init__(self):
+        super().__init__()
+        self.batches = []
+
+    def append_many(self, packets):
+        self.batches.append(len(packets))
+        super().append_many(packets)
+
+
+@pytest.mark.parametrize("suffix", [".h5", ".bin"])
+def test_capture_processes_the_first_packet_alone_then_readbuf_sized_batches(tmp_path, suffix):
+    raws = _stream(150)
+    backend = Backend(raws)
+    capture = ScopeSumCapture(backend, 0)
+    capture.analysis = _BatchLog()
+    ready = []
+    path = tmp_path / f"batched{suffix}"
+    result = capture.run(path, ready=lambda: ready.append(capture.analysis.packet_count),
+                         max_packets=150)
+    assert result["complete"] and ready == [1]
+    assert capture.analysis.batches == [1, 64, 64, 21]
+    reference = ScopeSumAnalysis()
+    for raw in raws:
+        reference.append(decode_sum_packet(raw))
+    left, right = capture.analysis.snapshot(), reference.snapshot()
+    assert left.pop("points").tolist() == right.pop("points").tolist()
+    assert left == right
+    assert [item.raw for item in read_sum_capture(path)] == raws
+
+
+def test_partial_batch_is_processed_once_its_first_packet_is_20_ms_old(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(scope_sums, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    class ClockBackend(Backend):
+        def read_dma_raw_frame(self):
+            clock[0] += 0.007  # one packet every 7 ms
+            return super().read_dma_raw_frame()
+
+    capture = ScopeSumCapture(ClockBackend(_stream(12)), 0)
+    capture.analysis = _BatchLog()
+    assert capture.run(max_packets=12)["complete"]
+    assert capture.analysis.batches == [1, 4, 4, 3]
+
+
+@pytest.mark.parametrize("fault", ["sum", "sequence", "read"])
+def test_error_inside_a_batch_keeps_the_prefix_and_reports_the_first_fault(tmp_path, fault):
+    raws = _stream(10)
+    kept, message = raws[:5], "Sum exceeds"
+    if fault == "sum":
+        bad = bytearray(raws[5])
+        struct.pack_into("<Q", bad, 40, 16 * 65535 + 1)
+        raws[5] = bytes(bad)
+        raws[7] = raws[7][:8] + bytes(8) + raws[7][16:]  # later, not reported
+    elif fault == "sequence":
+        del raws[5]
+        message = "sequence discontinuity"
+    else:
+        kept, message = raws, "injected EIO"
+
+    class FaultingBackend(Backend):
+        def read_dma_raw_frame(self):
+            try:
+                return super().read_dma_raw_frame()
+            except OSError:
+                raise OSError(errno.EIO, "injected EIO") from None
+
+    # Without the read fault, the fixture's end of data is a timeout without
+    # STOP, which also fails; the earlier packet fault is reported instead.
+    backend = (FaultingBackend if fault == "read" else Backend)(raws)
+    capture = ScopeSumCapture(backend, 0)
+    path = tmp_path / "fault.bin"
+    with pytest.raises(RuntimeError, match=message):
+        capture.run(path)
+    assert capture.analysis.packet_count == len(kept)
+    assert [item.raw for item in read_sum_capture(path)] == kept
+    assert backend.events[-2:] == ["stop", "close"] and "status" not in backend.events

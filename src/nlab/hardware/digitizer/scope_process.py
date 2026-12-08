@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -197,9 +197,13 @@ def _sum_session(context: ChildContext, request: ScopeSumRequest) -> Mapping[str
     class PublishingAnalysis(ScopeSumAnalysis):
         """The session's real analysis; the publisher thread mirrors it."""
 
-        def append(self, packet: ScopeSumPacket) -> None:
-            super().append(packet)
-            changed.set()
+        def append_many(self, packets: Sequence[ScopeSumPacket]) -> None:
+            # append() and batched capture both arrive here. Packets before a
+            # continuity error are accounted, so publish those as well.
+            try:
+                super().append_many(packets)
+            finally:
+                changed.set()
 
     analysis = PublishingAnalysis()
 

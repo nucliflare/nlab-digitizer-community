@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Current mode decodes and analyses periodic sums in batches** — the
+  reader handled each 4 KiB packet on its own, about 103 µs per packet on the
+  bench PC, so one channel kept up only to about 6 900 packets/s (windows of
+  about 288 ns) although the board can send about 10 200 (#8). It now
+  processes up to 64 packets together, the size of one network request, or
+  the packets received within 20 ms of a batch's first packet.
+  - Packet checks, continuity checks and recorded files are unchanged. An
+    invalid packet or a sequence break is reported for the same packet as
+    before, and the packets before it are still analysed and saved.
+  - The live Current display can lag by up to 20 ms plus one packet.
+  - Measured without hardware on a development PC, with synthetic IP124
+    packets (N 104) from a loopback iiod server: 21–23 µs per packet without
+    a file (was 72–75), 28–29 µs with a binary file (was 116–123) and 34 µs
+    with HDF5 (was 128–131).
+  - Not checked on hardware. With iiod on the board's CPU1 (PetaLinux #24),
+    one channel is expected to keep windows of about 200–210 ns; without it
+    the board's CPU0 stays the limit at about 6 400 packets/s.
+
 ## [0.9.12] — 2026-12-08
 
 List mode over the network keeps up with higher count rates: one channel
