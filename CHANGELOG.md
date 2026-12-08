@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.12] — 2026-12-08
+
+List mode over the network keeps up with higher count rates: one channel
+records without loss up to 2.0 M events/s instead of 1.2 M, and both channels
+together up to 2.4 M instead of 1.6 M.
+
 ### Changed
 
 - **Remote list mode fetches DMA frames in batches** — one channel recorded at
@@ -22,7 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A wait for an external trigger survives the board's periodic read timeout
     as before; any other transport error still ends and latches the session.
   - The capture status records `transport` and `readbuf_batch_frames`.
-  - The gain has not been measured on hardware yet.
+  - Measured on .128 (IP 122, pulse emulator, 60 s sessions, #7): one channel
+    is lossless up to 2.0 M events/s (was 1.2 M) and records up to 2.04 M;
+    two channels are lossless up to 2.4 M combined (was 1.6 M). Board CPU per
+    1 M events/s fell from 0.74 to about 0.54 cores. The limit is now the
+    board's CPU0, which takes every network and DMA interrupt.
+  - Not checked on hardware: `local:`, a long external-trigger wait across
+    server timeouts, STOP while the reader is blocked, and a Current or Scope
+    session running at the same time.
 
 ### Fixed
 
