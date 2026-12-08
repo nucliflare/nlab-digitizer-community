@@ -105,7 +105,9 @@ hardware.
 
 For a first measurement, use the live viewers before enabling DMA recording.
 DMA capture (Scope waveforms, Current periodic sums and MCA list mode) runs in
-its own background process, so a busy display cannot slow the reader. If the
+its own background process, so a busy display cannot slow the reader. Over a
+network connection the Scope and list-mode readers ask the board for up to 64
+complete frames at a time and keep the next request waiting. If the
 application closes unexpectedly during a capture, that process still stops the
 acquisition and completes the file. **Stop** keeps receiving the frames the
 hardware had already accepted until the stream goes quiet, so a recording keeps its

@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Remote list mode fetches DMA frames in batches** — one channel recorded at
+  most about 1.26 M events/s (21 MB/s) on .128 with no target core saturated,
+  because each 16 KiB frame was a separate synchronous request to the board
+  (#7). List mode over `ip:` now asks for up to 64 complete frames per request
+  and keeps the next request queued, as Scope DMA already does.
+  - Frame size, 64 kernel blocks, complete-frame checks, the STOP tail drain
+    and the next-session checks are unchanged. `local:` keeps the libiio
+    buffer.
+  - A wait for an external trigger survives the board's periodic read timeout
+    as before; any other transport error still ends and latches the session.
+  - The capture status records `transport` and `readbuf_batch_frames`.
+  - The gain has not been measured on hardware yet.
+
+### Fixed
+
+- **List mode no longer switches off the board's read timeout for every
+  client** — opening a list-mode session sent iiod `TIMEOUT 0`, which iiod
+  applies to the one context all clients share. A Current periodic-sum
+  recording already running waits for that timeout at STOP as its end-of-tail
+  proof and could then have ended in a fault. Found in the libiio 0.25 source,
+  not observed; remote list mode now sends no `TIMEOUT`.
+
 ## [0.9.11] — 2026-12-07
 
 List mode runs on boards with the new list-mode receiver IP 122 (.128 and

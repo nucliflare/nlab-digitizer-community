@@ -351,6 +351,8 @@ def _armable_mca_backend(
     )
     backend: Any = object.__new__(IIODigitizerBackend)
     backend._ch = 0
+    # A local context keeps the libiio Buffer transport (ip: uses iiod_stream).
+    backend._uri = "local:"
     backend._mca_dma_buf = None
     backend._lm_frame = lm_frame
     backend._mca_dma_pp = pulse

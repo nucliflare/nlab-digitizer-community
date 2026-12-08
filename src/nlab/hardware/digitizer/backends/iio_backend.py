@@ -25,6 +25,7 @@ from ..device_information import DigitizerInformation, collect_device_informatio
 from ..dma import ScopeDmaGeometry
 from ..iio_listmode import IIO_LM_EVENT_DTYPE, VDPP_ZC_CALC_SCHEMA
 from ..iio_scope_stream import IiodScopeStream
+from ..iiod_stream import IiodListModeStream
 from ..mca_parameters import (
     FRAME_SAMPLES_MIN,
     LEGACY_PILEUP_LIMITS,
@@ -153,6 +154,11 @@ _LM_IP_VERSIONS = (121, 122)
 # 1 MiB of coherent DMA memory per channel; the driver uses the generic
 # iio_dma_buffer block allocator and treats eight only as the reference.
 _LM_KERNEL_BUFFER_COUNT = 64
+# Remote list mode requests up to 64 complete frames per iiod READBUF and keeps
+# one request queued (iiod_stream.py), as Scope does. With one READBUF per
+# 16 KiB frame one channel recorded at most ~1.26 M ev/s (~21 MB/s) live on
+# .128 IP122 (2026-12-08, nlab #7) while no target core was saturated.
+_LM_IIOD_BATCH_FRAMES = 64
 # Old or capability-unknown Scope images must retain one block.  The current
 # provider-qualified driver advertises a recommended/max depth through IIO;
 # use that only after validating the complete capability tuple.
@@ -260,6 +266,12 @@ def _disable_mca_dma_client_timeout(context: iio.Context) -> None:
     does not forward the context's TIMEOUT command to it (network.c's
     network_open()/network_set_timeout()). That remote connection can still
     return ETIMEDOUT and is handled by _refill_mca_dma_buffer().
+
+    Used only for the libiio transport (local and non-batchable URIs). On a
+    remote context it would send ``TIMEOUT 0``, which iiod 0.25 applies to
+    its single shared context (iiod/ops.c set_timeout(), local.c
+    local_set_timeout(), ADI 8fb78e0): every client's refill, including a
+    Scope sum drain waiting for its server timeout, would then wait forever.
     """
     context.set_timeout(0)
 
@@ -713,7 +725,10 @@ class IIODigitizerBackend(DigitizerBackend):
         self._mca_dma_pp: iio.Device | None = None
         self._lm_frame: iio.Device | None = None
         self._lm_status_device: iio.Device | None = None
-        self._mca_dma_buf: iio.Buffer | None = None
+        self._mca_dma_buf: iio.Buffer | IiodListModeStream | None = None
+        # Transport of the most recently armed buffer; kept after close so
+        # the final capture status can report it.
+        self._mca_dma_transport: str | None = None
         self._mca_dma_reader: threading.Thread | None = None
         self._mca_dma_fault_latched = False
         self._mca_stop_uncertain = False
@@ -742,7 +757,10 @@ class IIODigitizerBackend(DigitizerBackend):
                 # shared software trigger for an arbitrary amount of time.
                 # Keep only the buffer stream unbounded; control I/O stays
                 # on mca_dma_control_ctx with its normal network timeout.
-                _disable_mca_dma_client_timeout(mca_dma_ctx)
+                # The batched iiod stream waits without a socket timeout
+                # and survives server timeouts, so it changes no context.
+                if not IiodListModeStream.supports_uri(uri):
+                    _disable_mca_dma_client_timeout(mca_dma_ctx)
                 log.debug(
                     "IIO backend ch%d: MCA DMA external-trigger wait "
                     "configured; retryable timeout errnos=%s",
@@ -1564,7 +1582,7 @@ class IIODigitizerBackend(DigitizerBackend):
 
     def _start_mca_reader_then_enable(
         self,
-        buf: iio.Buffer,
+        buf: iio.Buffer | IiodListModeStream,
         on_started: Callable[[], None] | None = None,
     ) -> int:
         """Start the first refill before pulse_processor.enable=1.
@@ -1694,9 +1712,18 @@ class IIODigitizerBackend(DigitizerBackend):
             )
 
         try:
-            self._mca_dma_buf = iio.Buffer(
-                lm_frame, _LM_FRAME_RECORDS, False,
-            )
+            if IiodListModeStream.supports_uri(self._uri):
+                # Same OPEN geometry, mask and block count as iio.Buffer();
+                # only the network request granularity changes.
+                self._mca_dma_buf = IiodListModeStream(
+                    self._uri, lm_frame.id, _LM_KERNEL_BUFFER_COUNT, _LM_IIOD_BATCH_FRAMES,
+                )
+                self._mca_dma_transport = "iiod-batched"
+            else:
+                self._mca_dma_buf = iio.Buffer(
+                    lm_frame, _LM_FRAME_RECORDS, False,
+                )
+                self._mca_dma_transport = "libiio"
         except OSError as exc:
             diagnostics = ", ".join(
                 f"{name}={self._lm_attr_get(name)}"
@@ -1727,8 +1754,9 @@ class IIODigitizerBackend(DigitizerBackend):
                 )
         log.debug(
             "IIO backend ch%d: MCA list-mode buffer armed (%d records, "
-            "%d bytes, %d kernel blocks)",
+            "%d bytes, %d kernel blocks, transport=%s)",
             self._ch, _LM_FRAME_RECORDS, _LM_FRAME_BYTES, _LM_KERNEL_BUFFER_COUNT,
+            self._mca_dma_transport,
         )
 
     def _parse_lm_block(self, raw: bytes) -> np.ndarray:
@@ -1739,7 +1767,47 @@ class IIODigitizerBackend(DigitizerBackend):
             )
         return np.frombuffer(raw, dtype=_LM_EVENT_DTYPE).copy()
 
-    def _refill_mca_dma_buffer(self, buf: iio.Buffer) -> int:
+    @staticmethod
+    def _refill_lm_block(buf: iio.Buffer | IiodListModeStream) -> int:
+        """One blocking refill of either transport; the exact completed byte count."""
+        if isinstance(buf, IiodListModeStream):
+            return buf.refill()
+        nbytes: int = iio._buffer_refill(buf._buffer)
+        return nbytes
+
+    @staticmethod
+    def _lm_block_bytes(buf: iio.Buffer | IiodListModeStream, nbytes: int) -> bytes:
+        """Copy the block of the latest successful refill."""
+        if isinstance(buf, IiodListModeStream):
+            return buf.read()
+        return ctypes.string_at(iio._buffer_start(buf._buffer), nbytes)
+
+    @staticmethod
+    def _lm_wait_timed_out(buf: iio.Buffer | IiodListModeStream, error: int | None) -> bool:
+        """A refill timeout that leaves the buffer usable: no block in the window.
+
+        The batched stream raises this for a server ``-ETIMEDOUT`` only; any
+        error that faulted it (a truncated reply included) is never retried.
+        """
+        if error not in _LIBIIO_TIMEOUT_ERRNOS:
+            return False
+        return not (isinstance(buf, IiodListModeStream) and buf.failed)
+
+    @classmethod
+    def _lm_stop_error_expected(
+        cls, buf: iio.Buffer | IiodListModeStream, error: int | None,
+    ) -> bool:
+        """Whether a refill error after Stop is cancellation or an empty wait.
+
+        A cancelled batched stream reports the host's ECANCELED (105 on
+        Windows, not the target's 125); its own flag identifies it, as for
+        the Scope stream.
+        """
+        if isinstance(buf, IiodListModeStream):
+            return buf.cancelled or cls._lm_wait_timed_out(buf, error)
+        return error in _LM_EXPECTED_CANCEL_ERRNOS
+
+    def _refill_mca_dma_buffer(self, buf: iio.Buffer | IiodListModeStream) -> int:
         """Wait for one list-mode block across server-side idle timeouts.
 
         libiio v0.26's network_open() creates a separate socket for the IIO
@@ -1755,6 +1823,10 @@ class IIODigitizerBackend(DigitizerBackend):
         nine seconds (across two remote ETIMEDOUT responses) while ch1 was
         armed normally; the shared software trigger then produced complete
         DMA frames and the capture closed with valid continuity diagnostics.
+
+        The batched iiod stream retries only a server ``-ETIMEDOUT``, which
+        ends that READBUF at a frame boundary and keeps the buffer; its next
+        request is already queued (iiod_stream.py).
         """
         timeout_count = 0
         # Lets the stop watchdog distinguish a reader blocked without data
@@ -1763,11 +1835,10 @@ class IIODigitizerBackend(DigitizerBackend):
         try:
             while True:
                 try:
-                    nbytes: int = iio._buffer_refill(buf._buffer)
-                    return nbytes
+                    return self._refill_lm_block(buf)
                 except OSError as exc:
                     if (
-                        exc.errno not in _LIBIIO_TIMEOUT_ERRNOS
+                        not self._lm_wait_timed_out(buf, exc.errno)
                         or self._mca_dma_stop_requested.is_set()
                     ):
                         raise
@@ -1805,13 +1876,12 @@ class IIODigitizerBackend(DigitizerBackend):
             if nbytes == 0 and self._mca_dma_stop_requested.is_set():
                 self._close_mca_dma_buffer(drain=False)
                 return np.empty(0, dtype=_LM_EVENT_DTYPE)
-            raw = ctypes.string_at(iio._buffer_start(buf._buffer), nbytes)
-            return self._parse_lm_block(raw)
+            return self._parse_lm_block(self._lm_block_bytes(buf, nbytes))
         except BaseException as exc:
             expected_stop = (
                 self._mca_dma_stop_requested.is_set()
                 and isinstance(exc, OSError)
-                and exc.errno in _LM_EXPECTED_CANCEL_ERRNOS
+                and self._lm_stop_error_expected(buf, exc.errno)
             )
             if not expected_stop:
                 self._mca_dma_fault_latched = True
@@ -1848,13 +1918,12 @@ class IIODigitizerBackend(DigitizerBackend):
             if nbytes == 0 and self._mca_dma_stop_requested.is_set():
                 self._close_mca_dma_buffer(drain=False)
                 return np.empty(0, dtype=_LM_EVENT_DTYPE)
-            raw = ctypes.string_at(iio._buffer_start(buf._buffer), nbytes)
-            return self._parse_lm_block(raw)
+            return self._parse_lm_block(self._lm_block_bytes(buf, nbytes))
         except BaseException as exc:
             expected_stop = (
                 self._mca_dma_stop_requested.is_set()
                 and isinstance(exc, OSError)
-                and exc.errno in _LM_EXPECTED_CANCEL_ERRNOS
+                and self._lm_stop_error_expected(buf, exc.errno)
             )
             if not expected_stop:
                 self._mca_dma_fault_latched = True
@@ -1869,18 +1938,24 @@ class IIODigitizerBackend(DigitizerBackend):
                 return np.empty(0, dtype=_LM_EVENT_DTYPE)
             raise
 
-    def _cancel_mca_dma_refill(self, buf: iio.Buffer, reason: str) -> None:
-        """Cancel one native refill with context for libiio's stderr noise.
+    def _cancel_mca_dma_refill(
+        self, buf: iio.Buffer | IiodListModeStream, reason: str,
+    ) -> None:
+        """Cancel one refill, with context for native libiio's stderr noise.
 
         libiio 0.26's IIO_ERROR macro writes directly to the process stderr
         and exposes no runtime callback in the shipped DLL. Redirecting that
         descriptor would be process-wide and could swallow unrelated errors
         from other threads. Log the meaning immediately before cancellation
-        instead, once per DMA session.
+        instead, once per DMA session. The batched iiod stream prints nothing.
         """
-        with self._mca_dma_lifecycle_lock:
-            explain = not self._mca_dma_cancel_explained
-            self._mca_dma_cancel_explained = True
+        if isinstance(buf, IiodListModeStream):
+            explain = False
+            log.debug("IIO backend ch%d: cancelling MCA DMA stream (%s)", self._ch, reason)
+        else:
+            with self._mca_dma_lifecycle_lock:
+                explain = not self._mca_dma_cancel_explained
+                self._mca_dma_cancel_explained = True
         if explain:
             log.info(
                 "IIO backend ch%d: cancelling blocked MCA DMA refill (%s). "
@@ -1898,7 +1973,7 @@ class IIODigitizerBackend(DigitizerBackend):
 
     def _drain_mca_for_close(
         self,
-        buf: iio.Buffer,
+        buf: iio.Buffer | IiodListModeStream,
         on_frame: Callable[[np.ndarray], None] | None,
     ) -> int:
         """Drain complete blocks until one second passes without data.
@@ -1919,22 +1994,21 @@ class IIODigitizerBackend(DigitizerBackend):
             entered.set()
             while not stop.is_set():
                 try:
-                    nbytes = iio._buffer_refill(buf._buffer)
-                    raw = ctypes.string_at(iio._buffer_start(buf._buffer), nbytes)
-                    frame = self._parse_lm_block(raw)
+                    nbytes = self._refill_lm_block(buf)
+                    frame = self._parse_lm_block(self._lm_block_bytes(buf, nbytes))
                     if on_frame is not None:
                         on_frame(frame)
                     drained += 1
                     last_activity[0] = time.monotonic()
                 except BaseException as exc:
-                    if getattr(exc, "errno", None) in (*_LIBIIO_TIMEOUT_ERRNOS, errno.EAGAIN):
+                    error = getattr(exc, "errno", None)
+                    if error == errno.EAGAIN or self._lm_wait_timed_out(buf, error):
                         # Inactivity is bounded by the owner, not by one
                         # server timeout. Final latched faults are checked too.
                         stop.wait(0.01)
                         continue
                     cancelled = stop.is_set() or getattr(self, "_mca_dma_buf_cancelled", False)
-                    if not (cancelled and getattr(exc, "errno", None)
-                            in _LM_EXPECTED_CANCEL_ERRNOS):
+                    if not (cancelled and self._lm_stop_error_expected(buf, error)):
                         # Do not retain a traceback that owns this closure and
                         # its Buffer reference across native buffer teardown.
                         errors.append((getattr(exc, "errno", None) or errno.EIO, str(exc)))
@@ -2020,10 +2094,15 @@ class IIODigitizerBackend(DigitizerBackend):
         except Exception as exc:
             errors.append((getattr(exc, "errno", None) or errno.EIO, f"Drain: {exc}"))
         self._mca_dma_buf = None
-        native = buf._buffer
-        buf._buffer = None
-        if native is not None:
-            iio._buffer_destroy(native)
+        if isinstance(buf, IiodListModeStream):
+            # Closing the dedicated data connection makes iiod cancel and
+            # destroy the remote IIO buffer; the gate wait below confirms it.
+            buf.close()
+        else:
+            native = buf._buffer
+            buf._buffer = None
+            if native is not None:
+                iio._buffer_destroy(native)
         del buf
         try:
             self._wait_for_mca_dma_release()
@@ -2210,7 +2289,12 @@ class IIODigitizerBackend(DigitizerBackend):
 
     def get_mca_dma_capture_status(self) -> dict[str, object]:
         """Best-effort final status, including failures; never retain tracebacks."""
+        transport = getattr(self, "_mca_dma_transport", None)
         status: dict[str, object] = {
+            "transport": transport or "unarmed",
+            "readbuf_batch_frames": (
+                _LM_IIOD_BATCH_FRAMES if transport == "iiod-batched" else 1
+            ),
             "dma_fault_kind": "lm_category",
             "recovery_required": self.mca_recovery_required(),
             "reader_active": bool(getattr(self, "_mca_dma_reader", None)),
