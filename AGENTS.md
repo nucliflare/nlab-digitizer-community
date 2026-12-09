@@ -223,3 +223,34 @@ changes.
   changes.
 - State exactly what was tested locally, what was tested live, and what remains
   source-derived or unverified.
+
+
+## Code Review Rules
+
+Apply when reviewing a diff. Report only findings with a concrete failure scenario,
+and name the section of this file a finding relies on.
+
+- P0: drives HV output without an explicit ON; writes `dma_enable` or list-buffer
+  gates directly; terminates a reader process instead of using its control pipe;
+  appends partial frames; recreates a buffer mid-file after `EINVAL`/`EIO`.
+- P1: breaks the DMA invariant order (steps 1–6); shares an `iio.Context` across
+  threads; relies on destructors for native buffer cleanup; repeats kernel register
+  encoding or skips `*_scale` on `*_raw`; selects per-channel devices by sorted order
+  where `channel_index` exists; makes a method called during controller construction raise.
+- P1: changes NDMA versions, the list-mode record layout, saved `record_schema`, or
+  public IIO/controller behavior when that is not the stated purpose of the change.
+- P2: lifecycle, format or settings change without a focused test; a transport
+  timeout not longer than the drain idle interval; exception tracebacks retained
+  across threads; Qt imports reachable from reader-process modules.
+- Flag new claims about driver behavior that cite no PetaLinux revision.
+- Do not report style enforced by ruff/mypy, generated `src/nlab/ui/` modules, or
+  captured notebook outputs.
+
+## Refactoring
+
+- A refactor preserves observable behavior. Bug fixes found during a refactor go in
+  separate commits, each starting with a test that reproduces the bug.
+- Never loosen, delete or regenerate test expectations to make a refactor pass; a
+  changed expectation means the change is not a refactor.
+- Moving code across the GUI/reader-process boundary or between threads, or reordering
+  stop/drain/close steps or queue backpressure, is a behavior change, not a refactor.

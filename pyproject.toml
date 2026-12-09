@@ -129,3 +129,6 @@ required-environments = [
 
 [tool.uv.sources]
 nlab-modbus = { git = "https://github.com/nucliflare/nlab-modbus", tag = "v0.3.0" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
