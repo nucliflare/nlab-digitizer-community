@@ -24,6 +24,13 @@ from nlab.hardware.digitizer.scope_sums import (
     read_sum_capture,
 )
 
+# Wire facts from PetaLinux scope-periodic-sum-v123.md and -v125.md (ea76e58).
+_MAGICS = {123: 0x31534D5553504456, 124: 0x32534D5553504456, 125: 0x33534D5553504456}
+_CAPACITIES = {123: 254, 124: 508, 125: 1016}
+# Bytes per window record: IP123 timestamp/sum pair, IP124 uint64, IP125 uint32.
+_RECORD_BYTES = {123: 16, 124: 8, 125: 4}
+_SUM_FORMATS = {123: "<Q", 124: "<Q", 125: "<I"}
+
 
 def packet(
     version=124,
@@ -36,28 +43,27 @@ def packet(
     stopped=False,
     missed=0,
 ):
-    capacity = 508 if version == 124 else 254
+    capacity = _CAPACITIES[version]
     count = capacity if count is None else count
-    magic = 0x32534D5553504456 if version == 124 else 0x31534D5553504456
     raw = bytearray(4096)
     struct.pack_into(
         "<4Q",
         raw,
         0,
         first,
-        magic,
+        _MAGICS[version],
         n | gap << 32 | count << 48,
         sequence | missed << 32 | int(stopped) << 63,
     )
-    for i in range(capacity if version == 124 else count):
-        if version == 124:
-            struct.pack_into("<Q", raw, 32 + 8 * i, total)
-        else:
+    for i in range(count if version == 123 else capacity):
+        if version == 123:
             struct.pack_into("<QQ", raw, 32 + 16 * i, (first + i * (n // 4 + gap)) & MASK64, total)
+        else:
+            struct.pack_into(_SUM_FORMATS[version], raw, 32 + _RECORD_BYTES[version] * i, total)
     return bytes(raw)
 
 
-@pytest.mark.parametrize("version,capacity", [(123, 254), (124, 508)])
+@pytest.mark.parametrize("version,capacity", [(123, 254), (124, 508), (125, 1016)])
 @pytest.mark.parametrize("total,mean", [(0, -32768.0), (16 * 32768, 0.0), (16 * 65535, 32767.0)])
 def test_packet_formats_exclude_padding_and_keep_native_ticks(version, capacity, total, mean):
     raw = packet(version, total=total)
@@ -68,7 +74,7 @@ def test_packet_formats_exclude_padding_and_keep_native_ticks(version, capacity,
     assert decoded.signed_means == (mean,) * capacity
 
 
-@pytest.mark.parametrize("version", [123, 124])
+@pytest.mark.parametrize("version", [123, 124, 125])
 def test_partial_stop_and_timestamp_wrap(version):
     raw = packet(version, count=3, first=MASK64 - 3, stopped=True)
     decoded = decode_sum_packet(raw)
@@ -78,9 +84,10 @@ def test_partial_stop_and_timestamp_wrap(version):
         decode_sum_packet(packet(version, count=3))
 
 
+@pytest.mark.parametrize("version", [124, 125])
 @pytest.mark.parametrize("mutation", ["length", "magic", "count", "padding", "sum", "geometry"])
-def test_corrupt_packets_are_rejected(mutation):
-    raw = bytearray(packet(count=2, total=10, stopped=True))
+def test_corrupt_packets_are_rejected(version, mutation):
+    raw = bytearray(packet(version, count=2, total=10, stopped=True))
     if mutation == "length":
         raw.pop()
     elif mutation == "magic":
@@ -90,11 +97,98 @@ def test_corrupt_packets_are_rejected(mutation):
     elif mutation == "padding":
         raw[-1] = 1
     elif mutation == "sum":
-        struct.pack_into("<Q", raw, 32, 16 * 65535 + 1)
+        struct.pack_into(_SUM_FORMATS[version], raw, 32, 16 * 65535 + 1)
     elif mutation == "geometry":
         struct.pack_into("<I", raw, 16, 17)
     with pytest.raises(ValueError):
         decode_sum_packet(bytes(raw))
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 1015, 1016])
+def test_ip125_decodes_uint32_sums_after_the_ip124_header(count):
+    stopped = count != 1016
+    raw = bytearray(packet(125, count=count, stopped=stopped, sequence=9, missed=4))
+    expected = [16 * 32768 + 3 * i for i in range(count)]
+    for i, total in enumerate(expected):
+        struct.pack_into("<I", raw, 32 + 4 * i, total)
+    for i in range(count, 1016):  # padding repeats the last valid sum
+        struct.pack_into("<I", raw, 32 + 4 * i, expected[-1])
+    decoded = decode_sum_packet(bytes(raw), ScopeSumGeometry(16, 125, 3))
+    assert decoded.sums.dtype == "uint64" and not decoded.sums.flags.writeable
+    assert decoded.sums.tolist() == expected
+    assert decoded.timestamps.tolist() == [(1 << 60) + 7 + 7 * i for i in range(count)]
+    assert (decoded.ip_version, decoded.sequence, decoded.missed_windows) == (125, 9, 4)
+    assert decoded.stop_flush == stopped
+
+
+def test_ip125_odd_stop_tail_repeats_the_last_sum_in_the_upper_half():
+    raw = bytearray(packet(125, count=3, total=16 * 40000, stopped=True))
+    assert struct.unpack_from("<II", raw, 32 + 8) == (16 * 40000, 16 * 40000)
+    assert decode_sum_packet(bytes(raw)).sums.tolist() == [16 * 40000] * 3
+    struct.pack_into("<I", raw, 32 + 4 * 3, 0)  # upper half of the final word
+    with pytest.raises(ValueError, match="padding in IP125"):
+        decode_sum_packet(bytes(raw))
+
+
+def test_ip125_full_scale_at_the_longest_window_fits_uint32_exactly():
+    full_scale = 8188 * 65535  # 536600580, the documented IP125 maximum
+    assert full_scale < 1 << 32
+    decoded = decode_sum_packet(packet(125, n=8188, gap=0, total=full_scale))
+    assert decoded.sums.tolist() == [full_scale] * 1016
+    assert decoded.signed_means[0] == 32767.0
+    with pytest.raises(ValueError, match="full-scale"):
+        decode_sum_packet(packet(125, n=8188, gap=0, total=full_scale + 1))
+
+
+def test_ip125_session_totals_stay_exact_beyond_uint32():
+    n, full_scale = 8188, 8188 * 65535
+    packets = [
+        decode_sum_packet(packet(125, n=n, gap=0, first=10 + i * 1016 * 2047,
+                                 sequence=i, total=full_scale))
+        for i in range(8)
+    ]
+    analysis = ScopeSumAnalysis()
+    analysis.append_many(packets)
+    snapshot = analysis.snapshot()
+    windows = 8 * 1016
+    assert snapshot["windows"] == windows and snapshot["skipped"] == 0
+    assert snapshot["signed_sum"] == windows * (full_scale - n * 32768)
+    assert snapshot["signed_sum"] > 1 << 32
+    assert snapshot["mean"] == pytest.approx(32767.0)
+    assert snapshot["ip_version"] == 125
+
+
+@pytest.mark.parametrize("armed,received", [(124, 125), (125, 124), (125, 123)])
+def test_ip_versions_are_never_decoded_as_each_other(armed, received):
+    with pytest.raises(ValueError, match="armed IP"):
+        decode_sum_packet(packet(received), ScopeSumGeometry(16, armed, 3))
+    packets, error = decode_sum_packets([packet(received)], ScopeSumGeometry(16, armed, 3))
+    assert packets == [] and error is not None and "armed IP" in str(error)
+
+
+@pytest.mark.parametrize("version", [121, 122, 126])
+def test_unknown_ip_versions_have_no_sum_geometry(version):
+    with pytest.raises(ValueError, match="geometry"):
+        ScopeSumGeometry(16, version, 3)
+
+
+@pytest.mark.parametrize("suffix", [".h5", ".bin"])
+def test_ip125_recording_roundtrips_raw_packets_and_wide_columns(tmp_path, suffix):
+    raws = [
+        packet(125, first=10 + i * 1016 * 7, sequence=i, total=16 * (32768 + i),
+               count=3 if i == 2 else None, stopped=i == 2)
+        for i in range(3)
+    ]
+    path = tmp_path / f"ip125{suffix}"
+    capture = ScopeSumCapture(Backend(raws, geometry=ScopeSumGeometry(16, 125, 3)), 0)
+    result = capture.run(path, max_packets=3)
+    assert result["complete"] and result["windows"] == 2 * 1016 + 3
+    assert [item.raw for item in read_sum_capture(path)] == raws
+    if suffix == ".h5":
+        with h5py.File(path, "r") as source:
+            assert source["sums"].dtype == "<u8"
+            assert source["valid_counts"][:].tolist() == [1016, 1016, 3]
+            assert json.loads(source.attrs["metadata_json"])["ip_version"] == 125
 
 
 def test_armed_geometry_is_checked_and_sums_are_not_waveforms():
@@ -154,17 +248,18 @@ def test_lossless_recording_roundtrip_and_incomplete_status(tmp_path):
 
 
 class Backend:
-    def __init__(self, raws, status=0, close_error=False):
+    def __init__(self, raws, status=0, close_error=False, geometry=None):
         self.raws = iter(raws)
         self.events = []
         self.status = status
         self.close_error = close_error
+        self.geometry = geometry or ScopeSumGeometry(16, 124, 3)
 
     def prepare_dma_capture(self):
         self.events.append("prepare")
 
     def get_scope_dma_geometry(self):
-        return ScopeSumGeometry(16, 124, 3)
+        return self.geometry
 
     def read_dma_raw_frame(self):
         self.events.append("read")
@@ -611,7 +706,7 @@ def _assert_batch_decodes_like_one_by_one(raws, geometry):
 
 
 def _valid_batch(version, count=5, first=(1 << 60) + 7, total=16 * 30000):
-    capacity = 508 if version == 124 else 254
+    capacity = _CAPACITIES[version]
     return [
         packet(version, first=(first + i * capacity * 7) & MASK64, sequence=i, total=total)
         for i in range(count)
@@ -619,15 +714,15 @@ def _valid_batch(version, count=5, first=(1 << 60) + 7, total=16 * 30000):
 
 
 def _faulty(version, fault):
-    capacity = 508 if version == 124 else 254
+    capacity = _CAPACITIES[version]
     raw = bytearray(_valid_batch(version)[2])
-    words = (32 + 8 * 5, 32 + 8 * 4) if version == 124 else (32 + 16 * 5, 32 + 16 * 4)
+    words = (32 + _RECORD_BYTES[version] * 5, 32 + _RECORD_BYTES[version] * 4)
     if fault == "length":
         return bytes(raw[:-1])
     if fault == "magic":
         raw[8] ^= 1
     elif fault == "other ABI":
-        struct.pack_into("<Q", raw, 8, 0x31534D5553504456 if version == 124 else 0x32534D5553504456)
+        struct.pack_into("<Q", raw, 8, _MAGICS[123 if version == 124 else 124])
     elif fault == "window":
         struct.pack_into("<I", raw, 16, 20)
     elif fault == "invalid window":
@@ -649,9 +744,15 @@ def _faulty(version, fault):
         raw = bytearray(packet(version, count=3, stopped=True, total=16 * 30000))
         raw[-1] = 1
     elif fault == "sum over full scale":
-        struct.pack_into("<Q", raw, words[0] + (8 if version == 123 else 0), 16 * 65535 + 1)
+        struct.pack_into(_SUM_FORMATS[version], raw, words[0] + (8 if version == 123 else 0),
+                         16 * 65535 + 1)
     elif fault == "sum at full scale":  # valid
-        struct.pack_into("<Q", raw, words[0] + (8 if version == 123 else 0), 16 * 65535)
+        struct.pack_into(_SUM_FORMATS[version], raw, words[0] + (8 if version == 123 else 0),
+                         16 * 65535)
+    elif version == 125 and fault == "odd tail upper half":
+        raw = bytearray(packet(version, first=(1 << 60) + 7 + 2 * capacity * 7, sequence=2,
+                               count=3, stopped=True, total=16 * 30000))
+        struct.pack_into("<I", raw, 32 + 4 * 3, 16 * 30000 + 1)
     elif version == 123 and fault == "header timestamp":
         struct.pack_into("<Q", raw, 0, struct.unpack_from("<Q", raw, 0)[0] + 7)
     elif version == 123 and fault == "zero step":
@@ -661,7 +762,7 @@ def _faulty(version, fault):
     elif version == 123 and fault == "backward step":
         struct.pack_into("<Q", raw, words[0], struct.unpack_from("<Q", raw, words[1])[0] - 7)
     else:
-        pytest.skip("IP123 only")
+        pytest.skip(f"{fault} does not apply to IP{version}")
     return bytes(raw)
 
 
@@ -669,11 +770,11 @@ _FAULTS = [
     "length", "magic", "other ABI", "window", "invalid window", "gap", "count 0",
     "count over capacity", "partial without STOP", "partial with STOP", "padding",
     "sum over full scale", "sum at full scale", "header timestamp", "zero step",
-    "off-grid step", "backward step",
+    "off-grid step", "backward step", "odd tail upper half",
 ]
 
 
-@pytest.mark.parametrize("version", [123, 124])
+@pytest.mark.parametrize("version", [123, 124, 125])
 @pytest.mark.parametrize("fault", _FAULTS)
 def test_batch_decoder_reports_the_first_bad_packet_like_one_by_one(version, fault):
     raws = _valid_batch(version)
@@ -682,7 +783,7 @@ def test_batch_decoder_reports_the_first_bad_packet_like_one_by_one(version, fau
     _assert_batch_decodes_like_one_by_one(raws, ScopeSumGeometry(16, version, 3))
 
 
-@pytest.mark.parametrize("version", [123, 124])
+@pytest.mark.parametrize("version", [123, 124, 125])
 def test_batch_decoder_matches_one_by_one_on_random_corruption(version):
     rng = random.Random(version)
     geometry = ScopeSumGeometry(16, version, 3)
@@ -698,11 +799,11 @@ def test_batch_decoder_matches_one_by_one_on_random_corruption(version):
         _assert_batch_decodes_like_one_by_one([bytes(raw) for raw in raws], geometry)
 
 
-@pytest.mark.parametrize("version", [123, 124])
+@pytest.mark.parametrize("version", [123, 124, 125])
 def test_valid_batches_never_fall_back_to_the_packet_decoder(version, monkeypatch):
     calls = []
     monkeypatch.setattr(scope_sums, "decode_sum_packet", lambda *args: calls.append(args))
-    capacity = 508 if version == 124 else 254
+    capacity = _CAPACITIES[version]
     raws = _valid_batch(version, count=3, first=MASK64 - 100)  # wraps in packet 0
     raws.append(packet(version, first=(MASK64 - 100 + 3 * capacity * 7) & MASK64,
                        sequence=3, count=2, stopped=True, total=16 * 65535))

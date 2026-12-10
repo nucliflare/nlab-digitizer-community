@@ -846,6 +846,34 @@ def test_invalid_sum_window_is_rejected_before_hardware_writes(qtbot, monkeypatc
         _close(device, scope, current)
 
 
+@pytest.mark.parametrize("version", [124, 125])
+def test_coverage_tooltip_names_the_packet_size_of_the_ip_version(
+    qtbot, monkeypatch, version,
+):
+    device, scope, current, _ = _views(qtbot, monkeypatch)
+    try:
+        analysis = ScopeSumAnalysis()
+        if version == 124:
+            analysis.append(_packet())
+        else:
+            raw = bytearray(4096)
+            struct.pack_into("<4Q", raw, 0, (1 << 60) + 1, 0x33534D5553504456,
+                             16 | (1016 << 48), 0)
+            struct.pack_into("<1016I", raw, 32, *([16 * (32768 + 7)] * 1016))
+            analysis.append(decode_sum_packet(bytes(raw)))
+        current._sum_worker = Mock(analysis=analysis, capture=object(), done=False)
+        current._render_sum_snapshot()
+        tooltip = current.ui.lblAcquisition.toolTip()
+        assert ("508-window packet" in tooltip) == (version == 124)
+        assert ("1016-window packet (about 0.1%)" in tooltip) == (version == 125)
+        # _packet() is a one-window STOP flush; the IP125 packet is full.
+        windows = 1 if version == 124 else 1016
+        assert current.ui.lblAcquisition.text().startswith(f"{windows:,} windows")
+    finally:
+        current._sum_worker = None
+        _close(device, scope, current)
+
+
 def test_sum_plot_breaks_at_missing_windows_including_timestamp_wrap(qtbot, monkeypatch):
     device, scope, current, _ = _views(qtbot, monkeypatch)
     try:

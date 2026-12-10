@@ -1,6 +1,7 @@
-"""IP123/IP124 periodic-sum packets and lossless, versioned recordings.
+"""IP123..IP125 periodic-sum packets and lossless, versioned recordings.
 
-Contract: PetaLinux bb8c57e, scope-periodic-sum-v123.md. Sums contain all N
+Contract: PetaLinux bb8c57e, scope-periodic-sum-v123.md (IP123/IP124) and
+PetaLinux ea76e58, scope-periodic-sum-v125.md (IP125). Sums contain all N
 original offset-binary ADC samples. They cannot recover waveforms or extrema.
 
 Window sums measure the detector signal in current (integrating) mode rather
@@ -38,8 +39,17 @@ if TYPE_CHECKING:
     from nlab.hardware.digitizer.reader_process import ReaderSession
 
 MASK64 = (1 << 64) - 1
-MAGICS = {0x31534D5553504456: 123, 0x32534D5553504456: 124}
+MAGICS = {0x31534D5553504456: 123, 0x32534D5553504456: 124, 0x33534D5553504456: 125}
 _MAGIC_BY_VERSION = {version: magic for magic, version in MAGICS.items()}
+# Windows in a full 4096-byte packet: IP123 timestamp/sum pairs, IP124 uint64
+# sums, IP125 uint32 sums. The keys are the IP versions nlab can decode.
+SUM_CAPACITIES = {123: 254, 124: 508, 125: 1016}
+# Wire type of the uniformly spaced IP124/IP125 sums. IP125 keeps the IP124
+# header and repeats the last valid sum in every later slot, including the
+# upper half of an odd STOP tail's final 64-bit word (PetaLinux ea76e58).
+_UNIFORM_SUM_DTYPES: dict[int, np.dtype[np.unsignedinteger[Any]]] = {
+    124: np.dtype("<u8"), 125: np.dtype("<u4"),
+}
 # Newest windows kept for the live plot (about 16 packets).
 _DISPLAY_POINTS = 8192
 # The capture reader decodes, analyses and records packets in batches of up
@@ -103,7 +113,7 @@ class ScopeSumGeometry:
                 type(value) is not int
                 for value in (self.ip_version, self.frame_samples, self.gap_cycles)
             )
-            or self.ip_version not in (123, 124)
+            or self.ip_version not in SUM_CAPACITIES
             or not 4 <= self.frame_samples <= 8188
             or self.frame_samples % 4
             or not 0 <= self.gap_cycles <= 65535
@@ -130,7 +140,8 @@ class ScopeSumPacket:
     Arrays (not tuples) keep decode and analysis vectorised: per-window
     Python work limited a reader to ~2700 packets/s (decode 203 us plus
     analysis 167 us per IP124 packet). ``records`` remains for callers that
-    want (timestamp, sum) pairs.
+    want (timestamp, sum) pairs. IP125's uint32 sums are widened to uint64
+    when decoded, so recordings and aggregates keep one wide type.
     """
 
     ip_version: int
@@ -177,17 +188,20 @@ def decode_sum_packet(raw: bytes, geometry: ScopeSumGeometry | None = None) -> S
     actual = ScopeSumGeometry(n, version, gap)
     if geometry is not None and actual != geometry:
         raise ValueError("Sum packet differs from the armed IP/window/gap")
-    capacity = 508 if version == 124 else 254
+    capacity = SUM_CAPACITIES[version]
     stopped = bool(state >> 63)
     if not 1 <= count <= capacity or (count != capacity and not stopped):
         raise ValueError("Invalid sum valid_count or partial packet without STOP flush")
     owned = bytes(raw)
     interval = np.uint64(actual.interval_ticks)
-    if version == 124:
-        stored = np.frombuffer(owned, dtype="<u8", count=508, offset=32)
+    if version in _UNIFORM_SUM_DTYPES:
+        stored = np.frombuffer(
+            owned, dtype=_UNIFORM_SUM_DTYPES[version], count=capacity, offset=32,
+        )
         if (stored[count:] != stored[count - 1]).any():
-            raise ValueError("Invalid last-valid-value padding in IP124 packet")
-        sums = stored[:count]
+            raise ValueError(f"Invalid last-valid-value padding in IP{version} packet")
+        sums = stored[:count].astype(np.uint64, copy=False)
+        sums.flags.writeable = False
         # uint64 arithmetic wraps modulo 2**64, i.e. the original "& MASK64".
         timestamps = np.uint64(first) + np.arange(count, dtype=np.uint64) * interval
         timestamps.flags.writeable = False
@@ -260,10 +274,11 @@ def _decode_valid_run(
     k = stop - start
     if not k:
         return []
-    words = np.frombuffer(b"".join(raws[start:stop]), dtype="<u8").reshape(k, 512)
+    joined = b"".join(raws[start:stop])
+    words = np.frombuffer(joined, dtype="<u8").reshape(k, 512)
     first, magic, config, state = words[:, 0], words[:, 1], words[:, 2], words[:, 3]
     n, gap = geometry.frame_samples, geometry.gap_cycles
-    capacity = 508 if geometry.ip_version == 124 else 254
+    capacity = SUM_CAPACITIES[geometry.ip_version]
     count = (config >> np.uint64(48)).astype(np.int64)
     ok = (
         (magic == np.uint64(_MAGIC_BY_VERSION[geometry.ip_version]))
@@ -272,22 +287,26 @@ def _decode_valid_run(
         & (count <= capacity)
         & ((count == capacity) | (state >> np.uint64(63)).astype(bool))
     )
-    body = words[:, 4:]
     full_scale = np.uint64(n * 65535)
     interval = np.uint64(geometry.interval_ticks)
     timestamps: npt.NDArray[np.uint64]
     sums: npt.NDArray[np.uint64]
-    if geometry.ip_version == 124:
-        valid = np.arange(508) < count[:, None]
-        last = body[np.arange(k), np.clip(count - 1, 0, 507)]
+    if geometry.ip_version in _UNIFORM_SUM_DTYPES:
+        dtype = _UNIFORM_SUM_DTYPES[geometry.ip_version]
+        # The 32-byte header is 4 uint64 or 8 uint32 slots.
+        stored = np.frombuffer(joined, dtype=dtype).reshape(k, -1)[:, 32 // dtype.itemsize:]
+        valid = np.arange(capacity) < count[:, None]
+        last = stored[np.arange(k), np.clip(count - 1, 0, capacity - 1)]
         # Valid sums are within N * full scale; padding repeats the last one.
-        ok &= np.where(valid, body <= full_scale, body == last[:, None]).all(axis=1)
-        sums = body
+        ok &= np.where(valid, stored <= full_scale, stored == last[:, None]).all(axis=1)
+        sums = stored.astype(np.uint64, copy=False)
+        sums.flags.writeable = False
         # Generated on the interval grid (wrapping modulo 2**64), so every
         # step equals the interval and needs no monotonic/grid check.
-        timestamps = first[:, None] + np.arange(508, dtype=np.uint64) * interval
+        timestamps = first[:, None] + np.arange(capacity, dtype=np.uint64) * interval
         timestamps.flags.writeable = False
     else:
+        body = words[:, 4:]
         valid = np.arange(254) < count[:, None]
         pairs = body.reshape(k, 254, 2)
         timestamps, sums = pairs[:, :, 0], pairs[:, :, 1]
@@ -878,7 +897,7 @@ class ScopeSumCapture:
             prepared = True
             geometry = self.backend.get_scope_dma_geometry()
             if not isinstance(geometry, ScopeSumGeometry):
-                raise ValueError("Periodic-sum capture requires mode 5 on IP123/IP124")
+                raise ValueError("Periodic-sum capture requires mode 5 on IP123/IP124/IP125")
             if path is not None:
                 metadata: dict[str, object] = dict(
                     channel=self.channel,

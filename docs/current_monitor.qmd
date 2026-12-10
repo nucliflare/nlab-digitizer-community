@@ -6,7 +6,7 @@ format:
 ---
 
 The per-channel **Current** workspace provides IIR polling, timestamped Scope
-DMA waveforms, and structured periodic sums on supported IP123/IP124 firmware. They are different raw signals and should not be compared as though
+DMA waveforms, and structured periodic sums on supported IP123–IP125 firmware. They are different raw signals and should not be compared as though
 they were interchangeable current measurements.
 
 ## Choose an acquisition mode
@@ -39,7 +39,7 @@ calibration.
 The monitor deliberately starts stopped. Merely opening the workspace does not
 create a polling connection or arm DMA.
 
-## Periodic sums (IP123/IP124)
+## Periodic sums (IP123–IP125)
 
 Periodic sums are available only from **Current**, not from Scope's waveform
 trigger selector. Stop any acquisition on this channel, then select
@@ -75,6 +75,9 @@ The sum monitor reports all-sample window means in ADC codes, sample-weighted
 session means, exposure, and missed windows. Expect a few missed windows even on an
 idle system: at gap 0 the IP skips one window while sealing each 508-window packet,
 so 256-sample windows reach about 99.8% coverage (measured live on IP124).
+IP125 packets hold 1016 uint32 sums instead of 508 uint64 sums, so the same
+single skip per packet costs about 0.1%: 99.90% coverage at gap 0 (measured live
+on .128, both channels).
 
 Shortest windows at gap 0, measured live on .128 (IP124) with the plot shown:
 
@@ -85,10 +88,27 @@ Shortest windows at gap 0, measured live on .128 (IP124) with the plot shown:
 | 160 samples (320 ns) | 99.6% | 97.6–98.5% | not recommended |
 | 128 samples (256 ns) and shorter | 84% and falling | — | — |
 
-Below about 160 samples the board's DMA and Ethernet path saturates near
+On IP124, below about 160 samples the board's DMA and Ethernet path saturates near
 26 MB/s (3.1–3.3 million windows/s, PetaLinux `scope-sum-short-window`
 report), so no host setting can avoid the loss. Results depend on the PC and
 on other board traffic; check the coverage shown under **Acquisition**.
+
+IP125 sends half the bytes per window, so much shorter windows keep up. Measured
+live on .128 on 2026-12-10, without the GUI (no plot), 5 s runs, channel A unless
+noted:
+
+| Window | Not recording | Binary (.bin) |
+|---|---|---|
+| 256 samples (512 ns) | 99.83% | 99.90% (A and B) |
+| 192 samples (384 ns) | 99.90% | 99.90% |
+| 160 samples (320 ns) | 99.88% (A), 99.35% (B) | 99.90% |
+| 128 samples (256 ns) | 99.86% | 99.55% |
+| 104 samples (208 ns) | 99.83% | 99.90% |
+
+99.90% is the single skip per packet alone. The lower results lost windows in
+bursts: the 128-sample binary file shows four gaps of 127 to 35 560 windows. At
+104 samples the board delivers about 4.8 million windows/s. The plot and other
+GUI work add host load that these runs did not include.
 
 Its aggregate data cannot supply
 pulse waveforms, extrema, or the noise inside a window. The series of window

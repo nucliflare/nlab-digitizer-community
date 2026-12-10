@@ -98,7 +98,7 @@ display resolution; steps do not reconstruct the analogue waveform.
 **Mode** uses the triggers advertised by the connected Scope. Level and edge
 modes capture individual waveforms. **Periodic** captures a frame at a fixed
 interval set by [Periodic gap](#scope-gap), using the IP122+ mean4 waveform format
-where supported. Structured [Periodic sums](#scope-sums) on IP123/IP124 are not
+where supported. Structured [Periodic sums](#scope-sums) on IP123–IP125 are not
 waveforms and are available only in [Current](#current-mode).
 
 **Level (raw)** is an ADC-code threshold, not volts or the MCA threshold.
@@ -1097,7 +1097,7 @@ qualification. See [mode](#current-mode) and [calibration](#current-calibration)
 IIR polling reads signed FPGA input-filter output for lightweight monitoring.
 Its host polling schedule is not a hardware-time sample grid. Scope DMA reads
 complete timestamped waveforms and computes sample-weighted statistics.
-**Periodic sums** (IP123/IP124) uses this plot for [window means](#scope-sums)
+**Periodic sums** (IP123–IP125) uses this plot for [window means](#scope-sums)
 with inline binary or HDF5 recording. Set its **Window size** and **Window gap** directly
 in Current while stopped; the preview shows window duration and start interval.
 Stop drains the reader and restores Scope waveform settings, including frame size. The sum view reports ADC codes
@@ -1152,6 +1152,8 @@ background; the live Current monitor is not involved.
   names the longest run and the finest reachable L.
 - **Packet skips.** At gap 0, IP124 skips one window while sealing each
   508-window packet, so runs are at most 508 windows long and Δf ≥ fs'/508.
+  IP125 skips one window per 1016-window packet, so its runs reach 1016
+  windows and Δf ≥ fs'/1016.
   **Bridge isolated single missing windows** replaces each single missing window
   by the mean of its two neighbours, so runs join. This invents data: a tone at
   f is reproduced times cos(2πf/fs') at a bridged window, which is exact well
@@ -1916,7 +1918,7 @@ trailer JSON holds `complete`, `cleanup_error`, `final_missed_windows`,
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
 | 0 | uint64 | first_tick | Start of the packet's first window, 8 ns ticks |
-| 8 | 8 bytes | magic | `VDPSUMS1` (IP123) or `VDPSUMS2` (IP124) |
+| 8 | 8 bytes | magic | `VDPSUMS1` (IP123), `VDPSUMS2` (IP124) or `VDPSUMS3` (IP125) |
 | 16 | uint32 | n | ADC samples per window, N |
 | 20 | uint16 | gap | Gap between windows, 8 ns clock cycles |
 | 22 | uint16 | count | Valid windows in this packet |
@@ -1927,6 +1929,9 @@ trailer JSON holds `complete`, `cleanup_error`, `final_missed_windows`,
 - **IP124** — up to 508 uint64 sums. Window *i* starts at
   `first_tick + i × (N/4 + gap)` ticks. Slots after `count` repeat the last sum
   and must be ignored.
+- **IP125** — up to 1016 uint32 sums, timed as on IP124. Slots after `count`
+  repeat the last sum, including the upper half of the final 8-byte word when
+  `count` is odd, and must be ignored. Add many sums in 64-bit integers.
 - **IP123** — up to 254 pairs of uint64 start tick and uint64 sum; the rest is
   zero.
 
@@ -1954,6 +1959,7 @@ TRAILER = struct.Struct("<16sI")
 TRAILER_MARKER = b"NSUM-END" + b"TRAILER\0"
 IP123 = int.from_bytes(b"VDPSUMS1", "little")
 IP124 = int.from_bytes(b"VDPSUMS2", "little")
+IP125 = int.from_bytes(b"VDPSUMS3", "little")
 PACKET_DTYPE = np.dtype([
     ("first_tick", "<u8"), ("magic", "<u8"), ("n", "<u4"),
     ("gap", "<u2"), ("count", "<u2"), ("sequence", "<u4"),
@@ -1989,11 +1995,13 @@ def read_nsum(path):
     ticks, sums = [], []
     for p in packets:
         count = int(p["count"])
-        if p["magic"] == IP124:
+        if p["magic"] in (IP124, IP125):
             step = np.uint64(int(p["n"]) // 4 + int(p["gap"]))
             index = np.arange(count, dtype=np.uint64)
             ticks.append(p["first_tick"] + index * step)
-            sums.append(p["words"][:count])
+            # IP125 packs two uint32 sums into each 8-byte word.
+            words = p["words"] if p["magic"] == IP124 else p["words"].view("<u4")
+            sums.append(words[:count].astype(np.uint64))
         elif p["magic"] == IP123:
             pairs = p["words"][:2 * count].reshape(count, 2)
             ticks.append(pairs[:, 0])
@@ -2097,7 +2105,8 @@ restores the waveform trigger, pretrigger, and gap after releasing DMA.
 at 2 ns/sample. **Window gap** is the unobserved time between windows, in us,
 with 0.008 us resolution and a 524.280 us maximum. Both controls apply on Start
 and stay locked through tail drain. Pretrigger is zero. Each 4096-byte packet transports
-254 timestamp/sum pairs (IP123) or 508 uniformly spaced sums (IP124). Only the
+254 timestamp/sum pairs (IP123), 508 uniformly spaced uint64 sums (IP124) or
+1016 uniformly spaced uint32 sums (IP125). Only the
 valid records contribute; STOP padding is excluded.
 
 The signed window mean is $S/N-32768$, where S is the offset-binary sum.

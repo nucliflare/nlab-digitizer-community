@@ -1174,7 +1174,7 @@ class ScopeController(QWidget):
         if self._replay_hardware_interlocked or self._session_replay_active:
             raise RuntimeError("exit session replay before starting periodic sums")
         if not self.current_sum_supported():
-            raise RuntimeError("periodic sums require supported IP123/IP124 Scope DMA")
+            raise RuntimeError("periodic sums require supported IP123/IP124/IP125 Scope DMA")
         if (
             self._sum_worker is not None
             or self._auto_setup_thread is not None

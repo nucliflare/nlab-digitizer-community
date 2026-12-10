@@ -35,7 +35,7 @@ from ..mca_parameters import (
     validate_frame_floor,
     validate_parameters,
 )
-from ..scope_sums import ScopeSumGeometry
+from ..scope_sums import SUM_CAPACITIES, ScopeSumGeometry
 from .base import DigitizerBackend
 
 log = logging.getLogger(__name__)
@@ -1138,8 +1138,10 @@ class IIODigitizerBackend(DigitizerBackend):
         # Driver emits alternating numeric selectors and descriptive names.
         advertised = tuple(int(item) for item in tokens if item.isdecimal())
         ip = self.get_ip_version()
+        # Offer sums only on IP versions whose packet format nlab decodes.
         return tuple(
-            mode for mode in advertised if mode in range(6) and (mode != 5 or ip in (123, 124))
+            mode for mode in advertised
+            if mode in range(6) and (mode != 5 or ip in SUM_CAPACITIES)
         )
 
     def request_scope_sum_stop(self) -> None:
@@ -1161,12 +1163,14 @@ class IIODigitizerBackend(DigitizerBackend):
                 int(self._dma_attr_get("sum_missed_windows")))
 
     def scope_sum_identity(self) -> dict[str, object]:
+        version = int(self._dma_attr_get("ip_version"))
         return {
             "uri": self._uri,
             "channel": self._ch,
             "device": self._dma_scope.id,
-            "ip_version": int(self._dma_attr_get("ip_version")),
-            "driver_reference": "PetaLinux bb8c57e",
+            "ip_version": version,
+            # The PetaLinux revision whose packet contract nlab decodes.
+            "driver_reference": "PetaLinux ea76e58" if version == 125 else "PetaLinux bb8c57e",
             "channel_mapping": "sorted discovery; physical A/B mapping not independently verified",
         }
 
@@ -2432,7 +2436,7 @@ class IIODigitizerBackend(DigitizerBackend):
         return int(self._attr_get("frame_samples"))
 
     def get_scope_dma_geometry(self) -> ScopeDmaGeometry | ScopeSumGeometry:
-        """Advertised mode-specific record geometry (PetaLinux bb8c57e).
+        """Advertised mode-specific record geometry (PetaLinux bb8c57e; IP125 ea76e58).
 
         Raw, mean4, and structured sum layouts are distinct. A legacy fallback
         is permitted only when all three geometry attributes are absent.
