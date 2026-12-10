@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.13] — 2026-12-10
+
+Current periodic sums run on Scope IP125 firmware, whose packets carry twice
+as many windows: on .128, windows as short as 208 ns kept 99.8–99.9%
+coverage, where IP124 fell to about 84% below 320 ns. The sum reader also
+decodes and analyses packets in batches, at about a third of the earlier
+per-packet cost.
+
 ### Added
 
 - **Current periodic sums on Scope IP125** — IP125 (PetaLinux ea76e58,
@@ -34,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     binary and HDF5 files reopened in Current Capture Analysis all passed.
   - Not tested with the Current window open (plot shown), nor on .135.
 
+### Changed
+
 - **Current mode decodes and analyses periodic sums in batches** — the
   reader handled each 4 KiB packet on its own, about 103 µs per packet on the
   bench PC, so one channel kept up only to about 6 900 packets/s (windows of
@@ -48,9 +58,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     packets (N 104) from a loopback iiod server: 21–23 µs per packet without
     a file (was 72–75), 28–29 µs with a binary file (was 116–123) and 34 µs
     with HDF5 (was 128–131).
-  - Not checked on hardware. With iiod on the board's CPU1 (PetaLinux #24),
-    one channel is expected to keep windows of about 200–210 ns; without it
-    the board's CPU0 stays the limit at about 6 400 packets/s.
+  - On hardware it ran only the IP125 sessions on .128 above, at up to about
+    4 700 packets/s per channel. IP124 above 6 900 packets/s is still not
+    measured: with iiod on the board's CPU1 (PetaLinux #24), one channel is
+    expected to keep windows of about 200–210 ns; without it the board's CPU0
+    stays the limit at about 6 400 packets/s.
 
 ## [0.9.12] — 2026-12-08
 
