@@ -15,7 +15,7 @@ Layout, little-endian:
     UTF-8 JSON (format, units, creation time, capture metadata, configuration
     YAML), zero padded so the first packet starts at a multiple of 4096 bytes.
 ``packets``
-    The 4096-byte IP123/IP124 periodic-sum packets, unchanged.
+    The 4096-byte IP123..IP125 periodic-sum packets, unchanged.
 ``trailer``
     One 4096-byte block written when the recording closes: a 16-byte marker,
     u32 JSON length, UTF-8 JSON (completion, cleanup error, final hardware

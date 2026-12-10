@@ -778,11 +778,18 @@ class CurrentMonitorController(QWidget):
             self.ui.lblAcquisition.setText(
                 f"{windows:,} windows · {coverage:.2f}% coverage"
             )
+            # One skipped window per packet at gap 0, measured live on .128:
+            # IP124 2026-11, IP125 2026-12-10 (99.90% coverage).
+            packet_note = (
+                "at gap 0 it skips one while sealing each 1016-window packet (about 0.1%)."
+                if snapshot.get("ip_version") == 125
+                else "at gap 0 it skips one while sealing each "
+                "508-window packet (about 0.2% at 256 samples)."
+            )
             self.ui.lblAcquisition.setToolTip(
                 f"{snapshot['samples']:,} ADC samples; exposure "
                 f"{snapshot['coverage_ns'] * 1e-9:.6g} s. Coverage counts the windows "
-                "the board missed; at gap 0 it skips one while sealing each "
-                "508-window packet (about 0.2% at 256 samples)."
+                f"the board missed; {packet_note}"
             )
             if not worker.done:
                 state = "Draining tail" if self._stop_requested else "Live sums"
@@ -1314,7 +1321,7 @@ class CurrentMonitorController(QWidget):
         if requested_mode in _MODE_NAMES:
             target = _MODE_NAMES.index(requested_mode)
             if target == _MODE_PERIODIC_SUM and not self._sum_supported():
-                raise ValueError("periodic_sum requires supported IP123/IP124 Scope DMA")
+                raise ValueError("periodic_sum requires supported IP123/IP124/IP125 Scope DMA")
             if target != self.ui.comboMode.currentIndex():
                 restart = self._is_running()
                 if restart:

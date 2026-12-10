@@ -23,6 +23,7 @@ import numpy.typing as npt
 from nlab.hardware.digitizer import scope_sum_file as sum_file
 from nlab.hardware.digitizer.scope_sums import (
     MASK64,
+    SUM_CAPACITIES,
     ScopeSumContinuity,
     ScopeSumGeometry,
     ScopeSumPacket,
@@ -235,7 +236,7 @@ def _binary_capture_info(
         # The producer seals every packet full except a final STOP flush
         # (scope-periodic-sum-v123.md). A partial packet elsewhere fails decode
         # when viewed, like any other invalid packet.
-        capacity = 508 if first.ip_version == 124 else 254
+        capacity = SUM_CAPACITIES[first.ip_version]
         if layout.packets > 1 and first.timestamps.size != capacity:
             raise ValueError("First sum packet is partial but not the last packet")
         counts[:] = capacity
@@ -294,7 +295,9 @@ def read_current_capture_info(
                 raise ValueError(f"Invalid {name} dataset layout")
         _check_cancelled(cancelled)
         counts = source["valid_counts"][:]
-        if len(counts) != len(source["packets"]) or np.any((counts < 1) | (counts > 508)):
+        if len(counts) != len(source["packets"]) or np.any(
+            (counts < 1) | (counts > max(SUM_CAPACITIES.values()))
+        ):
             raise ValueError("Truncated or invalid packet/count table")
         offsets = np.concatenate((np.zeros(1, dtype=np.uint64), np.cumsum(counts, dtype=np.uint64)))
         if len(source["timestamps"]) != int(offsets[-1]) or len(source["sums"]) != offsets[-1]:
@@ -304,6 +307,10 @@ def read_current_capture_info(
         if len(counts):
             packets = _Hdf5Source(source)
             first = _packet(packets, 0, offsets)
+            # The table check above allows the largest format; the recorded
+            # IP version sets this capture's own packet capacity.
+            if np.any(counts > SUM_CAPACITIES[first.ip_version]):
+                raise ValueError("Truncated or invalid packet/count table")
             last = _packet(packets, len(counts) - 1, offsets)
             geometry, first_stamp, duration_ticks = _span(first, last)
         text = source["configuration_yaml"][()] if "configuration_yaml" in source else ""

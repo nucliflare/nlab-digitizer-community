@@ -8,8 +8,10 @@ original 4096-byte packets and the same metadata; Current Capture Analysis and
 
 The HDF5 root attribute `format` is `nlab-scope-sums`; `format_version` is 1.
 This container stores measured Scope aggregates. It is independent of NDMA
-waveform and MCA event formats. IP123 and IP124 wire packets are decoded by
-`nlab.hardware.digitizer.scope_sums`.
+waveform and MCA event formats. IP123, IP124 and IP125 wire packets are decoded
+by `nlab.hardware.digitizer.scope_sums`. IP125 (PetaLinux ea76e58) keeps the
+IP124 header and window timing but carries up to 1016 uint32 sums instead of
+508 uint64 sums; the `sums` dataset and session totals widen them to uint64.
 
 | Dataset | Type / shape | Meaning |
 | --- | --- | --- |
@@ -100,7 +102,7 @@ their readers. All integers are little-endian.
 | --- | --- |
 | Preamble | `char[4] "NSUM"`, `u16 version` (1), `u16 reserved` (0), `u32 header_bytes` |
 | Header | `header_bytes` of UTF-8 JSON, zero padded so the first packet starts at a multiple of 4096 bytes |
-| Packets | The original 4096-byte IP123/IP124 packets, unchanged and in order |
+| Packets | The original 4096-byte IP123–IP125 packets, unchanged and in order |
 | Trailer | One 4096-byte block: `char[16] "NSUM-END" "TRAILER\0"`, `u32 json_bytes`, UTF-8 JSON, zero padding |
 
 The header JSON holds `format` (`nlab-scope-sums`), `format_version` (1),
@@ -126,6 +128,7 @@ Existing files are protected by exclusive creation, as for HDF5.
 ## Display history
 
 The 8192-point display history is bounded independently of the recording and
-sample-weighted totals. GUI updates do not discard recorded windows. IP123
-and IP124 host fixtures test the declared wire assumptions; live smoke tests
-exercise IP124 on both channels, without claiming detector calibration.
+sample-weighted totals. GUI updates do not discard recorded windows. IP123,
+IP124 and IP125 host fixtures test the declared wire assumptions; live smoke
+tests exercise IP124 and IP125 on both channels, without claiming detector
+calibration.

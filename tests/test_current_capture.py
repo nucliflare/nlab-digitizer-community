@@ -23,6 +23,10 @@ from nlab.views import current_capture_dialog
 from nlab.views.current_capture_dialog import CurrentCaptureDialog
 from nlab.workers import current_capture_worker as worker_module
 
+# Wire facts from PetaLinux scope-periodic-sum-v123.md and -v125.md (ea76e58).
+_MAGICS = {123: 0x31534D5553504456, 124: 0x32534D5553504456, 125: 0x33534D5553504456}
+_CAPACITIES = {123: 254, 124: 508, 125: 1016}
+
 
 @pytest.fixture
 def capture_file(tmp_path):
@@ -38,7 +42,7 @@ def capture_file(tmp_path):
         suffix=".h5",
     ):
         path = tmp_path / f"capture-{len(list(tmp_path.iterdir()))}{suffix}"
-        capacity = 508 if version == 124 else 254
+        capacity = _CAPACITIES[version]
         means = (np.arange(count) % 101 - 50).astype(float)
         if constant is not None:
             means[:] = constant
@@ -48,20 +52,21 @@ def capture_file(tmp_path):
                 size = min(capacity, count - row)
                 stamp = (first + (row + (gap_windows if row else 0)) * 4) & MASK64
                 raw = bytearray(4096)
-                magic = 0x32534D5553504456 if version == 124 else 0x31534D5553504456
                 struct.pack_into(
                     "<4Q",
                     raw,
                     0,
                     stamp,
-                    magic,
+                    _MAGICS[version],
                     16 | size << 48,
                     row // capacity | gap_windows << 32 | int(row + size == count) << 63,
                 )
-                for j in range(capacity if version == 124 else size):
+                for j in range(size if version == 123 else capacity):
                     total = int((means[row + min(j, size - 1)] + 32768) * 16)
                     if version == 124:
                         struct.pack_into("<Q", raw, 32 + 8 * j, total)
+                    elif version == 125:
+                        struct.pack_into("<I", raw, 32 + 4 * j, total)
                     else:
                         struct.pack_into("<QQ", raw, 32 + 16 * j, (stamp + j * 4) & MASK64, total)
                 writer.append(decode_sum_packet(bytes(raw)))
@@ -76,7 +81,7 @@ def capture_file(tmp_path):
     return create
 
 
-@pytest.mark.parametrize("version", [123, 124])
+@pytest.mark.parametrize("version", [123, 124, 125])
 @pytest.mark.parametrize("first", [(1 << 60) + 7, MASK64 - 3])
 def test_half_open_microsecond_chunks_preserve_native_counter_and_statistics(
     capture_file, version, first
@@ -362,7 +367,7 @@ def test_chunk_edge_roundoff_does_not_drop_exact_native_window(capture_file):
     assert chunk.skipped_windows == 0
 
 
-@pytest.mark.parametrize("version", [123, 124])
+@pytest.mark.parametrize("version", [123, 124, 125])
 @pytest.mark.parametrize("kernel", [1, 2, 7, 254, 508, 509, 2000])
 def test_moving_average_matches_full_resolution_trailing_oracle(capture_file, version, kernel):
     path, means = capture_file(version=version)
@@ -379,7 +384,7 @@ def test_moving_average_matches_full_resolution_trailing_oracle(capture_file, ve
     assert chunk.histogram_counts.sum() == len(means)
 
 
-@pytest.mark.parametrize("version,capacity", [(123, 254), (124, 508)])
+@pytest.mark.parametrize("version,capacity", [(123, 254), (124, 508), (125, 1016)])
 @pytest.mark.parametrize("gap", [0, 10])
 def test_moving_average_preserves_wrap_and_resets_only_at_native_gaps(
     capture_file,
@@ -593,7 +598,7 @@ def test_chunk_mean_reference_uses_raw_population_and_clears_on_empty_or_error(
         dialog.close_without_prompt()
 
 
-@pytest.mark.parametrize("version", [123, 124])
+@pytest.mark.parametrize("version", [123, 124, 125])
 @pytest.mark.parametrize("gap_windows", [0, 3])
 def test_binary_and_hdf5_captures_browse_identically(capture_file, version, gap_windows):
     kwargs = dict(version=version, count=2000, gap_windows=gap_windows, configuration="a: 1")
@@ -620,6 +625,25 @@ def test_binary_and_hdf5_captures_browse_identically(capture_file, version, gap_
         for field in ("timestamps", "values", "connect", "histogram_counts", "average_values"):
             np.testing.assert_array_equal(getattr(right, field), getattr(left, field))
     assert bin_path.stat().st_size < h5_path.stat().st_size
+
+
+def test_ip125_capture_opens_with_1016_window_packets(capture_file):
+    path, means = capture_file(version=125, count=2100)
+    info = reader.read_current_capture_info(path)
+    assert info.geometry is not None and info.geometry.ip_version == 125
+    assert info.offsets.tolist() == [0, 1016, 2032, 2100]
+    chunk = reader.read_current_chunk(info, 0, info.duration_us)
+    np.testing.assert_array_equal(chunk.values, means)
+
+
+def test_count_table_above_the_recorded_version_capacity_is_rejected(capture_file):
+    # 1116 windows: IP124 packets of 508, 508 and 100. 600 fits IP125's
+    # packet but not IP124's, and the column totals still match.
+    path, _ = capture_file(version=124, count=1116)
+    with h5py.File(path, "r+") as source:
+        source["valid_counts"][1:] = [600, 8]
+    with pytest.raises(ValueError, match="count table"):
+        reader.read_current_capture_info(path)
 
 
 def test_binary_capture_without_trailer_stays_readable_and_incomplete(capture_file):

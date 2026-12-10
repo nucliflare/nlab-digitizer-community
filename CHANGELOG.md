@@ -9,7 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
+### Added
+
+- **Current periodic sums on Scope IP125** — IP125 (PetaLinux ea76e58,
+  scope-periodic-sum-v125.md) packs 1016 uint32 window sums into each 4 KiB
+  packet instead of IP124's 508 uint64 sums, so one packet covers twice as
+  many windows. Current now offers Periodic sums on IP125, records its
+  packets unchanged in binary and HDF5 files, and opens them in Current
+  Capture Analysis. Before, an IP125 board showed no Periodic sums mode.
+  - Sums are widened to 64 bits on decode, so HDF5 `sums` columns, session
+    totals and file readers keep their existing types. IP123 and IP124
+    packets, files and checks are unchanged, and an armed version never
+    decodes another version's packets.
+  - The help's NSUM example reader and the sum file format notes describe
+    the IP125 packet, including the repeated last sum in the upper half of an
+    odd final 8-byte word.
+  - Live on .128 (IP125 on both channels), without the GUI, through the
+    reader process: 23 sessions, all complete, Scope settings restored.
+    At gap 0 the board skips one window per 1016-window packet, so coverage
+    is 99.90% (IP124: 99.8%), with no gaps inside packets. 104-sample
+    (208 ns) windows kept 99.83–99.90% at about 4.8 million windows/s, where
+    IP124 fell to about 84% below 160 samples. Odd STOP tails (67, 99, 245
+    and 1001 windows), windows of 4 and 8188 samples, the largest gap, and
+    binary and HDF5 files reopened in Current Capture Analysis all passed.
+  - Not tested with the Current window open (plot shown), nor on .135.
 
 - **Current mode decodes and analyses periodic sums in batches** — the
   reader handled each 4 KiB packet on its own, about 103 µs per packet on the

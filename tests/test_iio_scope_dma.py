@@ -785,7 +785,7 @@ def test_scope_converter_rejects_partial_frame(tmp_path: Path) -> None:
         convert_scope(source, destination)
 
 
-@pytest.mark.parametrize("version", [123, 124])
+@pytest.mark.parametrize("version", [123, 124, 125])
 @pytest.mark.parametrize(
     "uri,qualified", [("ip:board", True), ("ip:board", False), ("local:", True)]
 )
@@ -838,3 +838,42 @@ def test_sum_transport_batches_only_qualified_remote_dma(monkeypatch, version, u
     else:
         assert not streams and native == [(2048, False)]
         assert backend._dma_capture_transport == "libiio"
+
+
+def _attrs(values: dict[str, str]) -> dict[str, SimpleNamespace]:
+    return {name: SimpleNamespace(value=value) for name, value in values.items()}
+
+
+@pytest.mark.parametrize(
+    "version,offered", [(121, False), (122, False), (123, True), (124, True), (125, True),
+                        (126, False)],
+)
+def test_sum_mode_is_offered_only_on_ip_versions_nlab_decodes(version, offered):
+    backend = object.__new__(IIODigitizerBackend)
+    backend._scope = SimpleNamespace(attrs=_attrs({
+        # Selectors alternate with names, as vdpp-scope.c advertises them.
+        "trigger_mode_available": "0 above 1 below 2 falling 3 rising 4 periodic 5 sum",
+        "ip_version": str(version),
+    }))
+    expected = (0, 1, 2, 3, 4, 5) if offered else (0, 1, 2, 3, 4)
+    assert backend.get_scope_trigger_modes() == expected
+
+
+@pytest.mark.parametrize("version,reference", [(124, "bb8c57e"), (125, "ea76e58")])
+def test_mode_5_geometry_and_identity_follow_the_ip_version(version, reference):
+    backend = object.__new__(IIODigitizerBackend)
+    backend._uri, backend._ch = "ip:board", 1
+    values = {
+        "frame_samples": "1024", "trigger_mode": "5", "ip_version": str(version),
+        "dma_frame_bytes": "4096", "dma_waveform_samples": "0", "dma_sample_decimation": "0",
+        "frame_period_cycles": "625",
+    }
+    backend._dma_scope = SimpleNamespace(id="iio:device13", attrs=_attrs(values))
+    assert backend.get_scope_dma_geometry() == ScopeSumGeometry(1024, version, 625)
+    identity = backend.scope_sum_identity()
+    assert identity["ip_version"] == version
+    assert identity["driver_reference"] == f"PetaLinux {reference}"
+    values["ip_version"] = "126"
+    backend._dma_scope = SimpleNamespace(id="iio:device13", attrs=_attrs(values))
+    with pytest.raises(ValueError, match="geometry"):
+        backend.get_scope_dma_geometry()

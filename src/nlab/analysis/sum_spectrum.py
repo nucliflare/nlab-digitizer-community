@@ -13,8 +13,9 @@ ns))|``: 0.637 (-3.9 dB) at fs'/2 when D = 1, first null at fs'/D. Content
 above fs'/2 aliases with little attenuation.
 
 Missing windows break the series, and a spectrum must not run across them:
-IP124 skips one window while sealing each 508-window packet at gap 0, and the
-host can lose more. The series is split into gapless runs. Welch (1967)
+IP124 skips one window while sealing each 508-window packet at gap 0 (IP125:
+each 1016-window packet), and the host can lose more. The series is split into
+gapless runs. Welch (1967)
 segments of L windows, Hann-windowed with 50 % overlap, are taken inside runs
 only and averaged over all runs in linear power, with the normalisation of
 ``waveform_spectrum.frame_psd``. ``delta_f = fs'/L``: resolving 50 Hz needs

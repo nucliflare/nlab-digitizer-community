@@ -34,6 +34,7 @@ from nlab.help.content import load_topics
 _PYTHON_BLOCK = re.compile(r"```python\n(.*?)```", re.DOTALL)
 _IP123_MAGIC = 0x31534D5553504456
 _IP124_MAGIC = 0x32534D5553504456
+_IP125_MAGIC = 0x33534D5553504456
 
 
 @pytest.fixture
@@ -268,6 +269,17 @@ def _ip124(sequence: int, first: int, sums: np.ndarray, *, missed: int = 0,
     return bytes(raw)
 
 
+def _ip125(sequence: int, first: int, sums: np.ndarray, *, missed: int = 0,
+           stop: bool = False) -> bytes:
+    raw = bytearray(4096)
+    struct.pack_into("<QQIHHII", raw, 0, first, _IP125_MAGIC, 256, 2, len(sums),
+                     sequence, missed | (int(stop) << 31))
+    words = np.frombuffer(raw, dtype="<u4", count=1016, offset=32)
+    words[: len(sums)] = sums
+    words[len(sums):] = sums[-1]
+    return bytes(raw)
+
+
 def _ip123(sequence: int, first: int, sums: np.ndarray, *, stop: bool = False) -> bytes:
     raw = bytearray(4096)
     struct.pack_into("<QQIHHII", raw, 0, first, _IP123_MAGIC, 8, 0, len(sums),
@@ -322,6 +334,31 @@ def test_current_example_reads_an_ip124_recording(
     assert example["lost"] == 3
     np.testing.assert_allclose(example["mean_code"], np.concatenate(sums) / 256 - 32768)
     assert example["t_s"][-1] == pytest.approx((third + 6 * interval - first) * 8e-9)
+
+
+def test_current_example_reads_an_ip125_recording_with_an_odd_stop_tail(
+    tmp_path: Path, run_example: Callable[[str], dict[str, Any]],
+) -> None:
+    interval = 256 // 4 + 2
+    full_scale = 256 * 65535
+    sums = [full_scale - np.arange(1016, dtype=np.uint64) * 5,
+            np.full(7, full_scale, dtype=np.uint64)]  # odd STOP tail
+    first = 2**62
+    second = first + 1016 * interval
+    raws = [_ip125(0, first, sums[0]), _ip125(1, second, sums[1], stop=True)]
+    packets = _record_sums(tmp_path / "current.bin", raws, missed=0)
+
+    example = run_example("format-current")
+
+    capture = example["capture"]
+    assert capture["sums"].dtype == np.uint64
+    np.testing.assert_array_equal(capture["sums"], np.concatenate(sums))
+    np.testing.assert_array_equal(
+        capture["timestamps"], np.concatenate([p.timestamps for p in packets]),
+    )
+    assert example["lost"] == 0 and example["complete"] is True
+    assert int(capture["sums"].sum()) == int(np.concatenate(sums).sum(dtype=np.uint64))
+    np.testing.assert_allclose(example["mean_code"], np.concatenate(sums) / 256 - 32768)
 
 
 def test_current_example_reads_ip123_and_an_unclosed_recording(
