@@ -1362,7 +1362,7 @@ class MainAppWindow(QMainWindow):
         box.setInformativeText(
             f"{detail}\n\n"
             "Polling and acquisition on the lost connection have stopped. Reconnecting "
-            "stops all running measurements and replaces every board connection. You "
+            "stops all running measurements and commands reconnected HV channels OFF. You "
             "can also reconnect later with Connection → Reconnect Device."
         )
         reconnect = box.addButton("Reconnect", QMessageBox.ButtonRole.AcceptRole)
@@ -1377,8 +1377,9 @@ class MainAppWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "Reconnect Device",
-            "This will stop all running measurements and re-establish the "
-            "device connection. Continue?",
+            "This will stop all running measurements and reconnect the devices. "
+            "Each reconnected HV channel will be commanded OFF, even if a later "
+            "channel fails. Continue?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:

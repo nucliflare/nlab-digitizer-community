@@ -1992,6 +1992,7 @@ class MainWindowController:
         *,
         board_label: str | None,
         on_progress: Callable[[str], None] | None,
+        replacing_from: int | None = None,
     ) -> tuple[list[Digitizer], list[DigitizerChannel]]:
         devices: list[Digitizer] = []
         try:
@@ -2007,6 +2008,21 @@ class MainWindowController:
                 devices.append(
                     self._connect_endpoint_channel(endpoint.host, endpoint.port, channel)
                 )
+                if replacing_from is not None:
+                    replacement = getattr(devices[-1], "hv", None)
+                    if replacement is not None:
+                        # Reconnect iterates the unchanged endpoint/channel order.
+                        # Inhibit both handles before either can be closed on rollback.
+                        index = replacing_from + channel
+                        previous = self._devices[index].hv
+                        try:
+                            replacement.reconnect_off(previous)
+                        finally:
+                            panel = self._psu_controller_by_device.get(index) if hasattr(
+                                self, "_psu_controller_by_device"
+                            ) else None
+                            if panel is not None:
+                                panel.refresh_output_state()
         except Exception:
             self._close_connection_devices(
                 devices,
@@ -2033,6 +2049,7 @@ class MainWindowController:
                     digitizer,
                     board_label=f"D{digitizer + 1}",
                     on_progress=on_progress,
+                    replacing_from=len(devices),
                 )
                 devices.extend(opened)
                 addresses.extend(opened_addresses)

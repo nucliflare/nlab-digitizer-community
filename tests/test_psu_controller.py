@@ -150,6 +150,24 @@ def test_hv_on_and_off_are_explicit_commands(qtbot: QtBot) -> None:
     assert controller.status.text() == ""
 
 
+def test_failed_off_can_be_retried_during_replay(qtbot: QtBot) -> None:
+    backend = _sipm_backend()
+    backend.get_hv_output_enabled.return_value = True
+    controller = PSUController(HVSupply(backend))
+    qtbot.addWidget(controller)
+    backend.get_hv_output_enabled.return_value = False
+    backend.set_hv_output_enabled.side_effect = [OSError("zero failed"), None]
+    controller.ui.btnHvOff.click()
+    assert "unconfirmed" in controller.ui.lblHvOutputState.text().lower()
+    assert not controller.ui.btnHvOn.isEnabled()
+    controller.set_replay_hardware_interlock(True)
+    assert controller.ui.btnHvOff.isEnabled()
+    controller.ui.btnHvOff.click()
+    assert controller.ui.lblHvOutputState.text() == "OFF"
+    assert not controller.ui.btnHvOff.isEnabled()
+    assert not controller.ui.btnHvOn.isEnabled()
+
+
 def test_failed_hv_on_is_reported_and_leaves_the_output_off(qtbot: QtBot) -> None:
     backend = _sipm_backend()
     controller = PSUController(HVSupply(backend))

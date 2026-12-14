@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import AbstractContextManager, nullcontext
 from enum import IntEnum
 from typing import TypedDict
 
@@ -84,6 +85,7 @@ class HVSupply:
     def __init__(self, backend: IDSBackend) -> None:
         self._b = backend
         self._sipm_available: bool | None = None
+        self.off_unconfirmed = False
 
     def sipm_available(self) -> bool:
         """Check whether a SiPM module is present on this channel.
@@ -174,6 +176,13 @@ class HVSupply:
 
     # ---- HV bias supply ----
 
+    def batch_hv_settings(self) -> AbstractContextManager[None]:
+        batch = getattr(self._b, "batch_hv_settings", None)
+        if batch is None:
+            return nullcontext()
+        transaction: AbstractContextManager[None] = batch()
+        return transaction
+
     def set_hv_voltage(self, val: float) -> None:
         """Store the requested magnitude; it drives the output only while ON."""
         HV_PARAMETER_SPECS[HVParam.HV_VOLTAGE].validate(val, "hv_voltage")
@@ -188,7 +197,19 @@ class HVSupply:
         OFF commands zero output. The Hamamatsu modules keep their unswitched
         12 V feed, so it does not prove physical discharge.
         """
+        if not enabled:
+            self.off_unconfirmed = True
         self._b.set_hv_output_enabled(bool(enabled))
+        self.off_unconfirmed = False
+
+    def reconnect_off(self, previous: HVSupply | None) -> None:
+        """Keep both handles inhibited even if opening a later channel fails."""
+        if previous is not None:
+            previous.off_unconfirmed = True
+            previous._b.inhibit_hv_for_reconnect()
+        self.set_hv_output_enabled(False)
+        if previous is not None:
+            previous.off_unconfirmed = False
 
     def get_hv_output_enabled(self) -> bool:
         return self._b.get_hv_output_enabled()

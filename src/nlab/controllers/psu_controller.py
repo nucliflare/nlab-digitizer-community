@@ -280,14 +280,22 @@ class PSUController(QWidget):
             return False
         return True
 
+    def refresh_output_state(self) -> None:
+        self._show_hv_output_state(self.hv.get_hv_output_enabled())
+
     def _show_hv_output_state(self, enabled: bool) -> None:
+        if self.hv.off_unconfirmed is True:
+            self.ui.lblHvOutputState.setText("OFF unconfirmed")
+            self.ui.btnHvOn.setEnabled(False)
+            self.ui.btnHvOff.setEnabled(True)
+            return
         self.ui.lblHvOutputState.setText("ON" if enabled else "OFF")
         self.ui.btnHvOn.setEnabled(not enabled and not self._replay_hardware_interlocked)
         # OFF stays available during replay: it only ever removes drive.
         self.ui.btnHvOff.setEnabled(enabled)
 
     def _on_hv_output_requested(self, enabled: bool) -> None:
-        if enabled and self._replay_hardware_interlocked:
+        if enabled and (self._replay_hardware_interlocked or self.hv.off_unconfirmed is True):
             return
         state = "ON" if enabled else "OFF"
         try:

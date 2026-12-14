@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
@@ -324,10 +325,14 @@ def validate_psu_settings(
                 "TMP117 (cha_temp/chb_temp), which the board does not expose; set the "
                 "compensation mode to 0 in the configuration to load it here."
             )
-    if "hv_voltage" in psu:
-        HV_PARAMETER_SPECS[HVParam.HV_VOLTAGE].validate(
-            float(psu["hv_voltage"]), "hv_voltage",
-        )
+    for key, param in (
+        ("hv_voltage", HVParam.HV_VOLTAGE),
+        ("hv_compens_ct", HVParam.HV_COMPENS_CT),
+        ("hv_compens_tref", HVParam.HV_COMPENS_TREF),
+        ("temp_digital_enable", HVParam.TEMP_DIGITAL_ENABLE),
+    ):
+        if key in psu:
+            HV_PARAMETER_SPECS[param].validate(float(psu[key]), key)
 
 
 def apply_psu_hardware(
@@ -345,21 +350,20 @@ def apply_psu_hardware(
         return
     validate_psu_settings(settings, hv)
     psu = _mapping(settings, "psu")
-    _apply_floats(
-        psu,
-        (
+    changes_output = any(key in psu for key in (
+        "hv_compens_ct", "hv_compens_tref", "hv_compens_mode", "hv_voltage",
+    ))
+    batch = hv.batch_hv_settings() if changes_output and isinstance(hv, HVSupply) else nullcontext()
+    with batch:
+        _apply_floats(psu, (
             ("hv_compens_ct", hv.set_hv_compens_ct),
             ("hv_compens_tref", hv.set_hv_compens_tref),
-        ),
-    )
-    _apply_ints(
-        psu,
-        (
+        ))
+        _apply_ints(psu, (
             ("hv_compens_mode", hv.set_hv_compens_mode),
             ("temp_digital_enable", hv.set_temp_digital_enable),
-        ),
-    )
-    _apply_floats(psu, (("hv_voltage", hv.set_hv_voltage),))
+        ))
+        _apply_floats(psu, (("hv_voltage", hv.set_hv_voltage),))
     if hv.sipm_available():
         _apply_ints(
             psu,
