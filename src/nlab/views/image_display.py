@@ -16,11 +16,13 @@ def transparent_sparse_bins(
     Pyqtgraph renders NaN image pixels with zero alpha. Signed corrected
     coincidence values use their magnitude for the occupancy threshold.
     """
-    image = np.asarray(displayed, dtype=np.float64).copy()
+    image = np.array(displayed, dtype=np.float64, order="C", copy=True)
     bin_counts = np.asarray(counts)
     if image.shape != bin_counts.shape:
         raise ValueError("display image and count matrix must have matching shapes")
-    image[np.abs(bin_counts) <= maximum_hidden_count] = np.nan
+    if bin_counts.dtype.kind != "u":
+        bin_counts = np.abs(bin_counts)
+    image[bin_counts <= maximum_hidden_count] = np.nan
     return image
 
 

@@ -34,6 +34,21 @@ def test_iio_events_accumulate_ratio_matrix_and_projections() -> None:
     )
 
 
+def test_shifted_psd_counts_each_gate_boundary_without_modifying_input() -> None:
+    events = np.zeros(5, dtype=_LM_EVENT_DTYPE)
+    events["trapezoid_energy"] = [1, 32767, 32768, 65535, 0]
+    events["charge_energy"] = [0, 32767, 16384, 0, 42]
+    original = events.tobytes()
+    accumulator = PsdAccumulator(
+        energy_bins=2, ratio_bins=2, energy_right_shift=15, ratio_range=(0.0, 1.0),
+    )
+    accumulator.add_events(events[:4])
+    accumulator.add_events(events[::-1])
+    np.testing.assert_array_equal(accumulator.matrix, [[2, 2], [0, 4]])
+    assert accumulator.statistics.zero_total == 1
+    assert events.tobytes() == original
+
+
 def test_legacy_events_use_energy_and_short_energy() -> None:
     events = np.zeros(2, dtype=_EVENT_DTYPE)
     events["energy"] = [1000, 2000]

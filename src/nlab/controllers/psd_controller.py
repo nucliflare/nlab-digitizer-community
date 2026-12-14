@@ -457,11 +457,11 @@ class PSDController(QWidget):
     def _render_image(self) -> None:
         """Change density colors without rebinning or touching projections/fits."""
         matrix = self._accumulator.matrix.T
-        image = matrix.astype(np.float64)
+        displayed = transparent_sparse_bins(matrix, matrix)
         if self.ui.comboMatrixScale.currentData() == "log":
-            image = np.log1p(image)
-        high = max(1.0, float(image.max(initial=0.0)))
-        displayed = transparent_sparse_bins(image, matrix)
+            np.log1p(displayed, out=displayed)
+        # Hidden counts (0 and 1) never exceed the minimum colour scale.
+        high = max(1.0, float(np.nanmax(displayed, initial=0.0)))
         self._psd_image.setImage(displayed, autoLevels=False, levels=(0.0, high))
         energy_low, energy_high = self._accumulator.energy_range
         ratio_low, ratio_high = self._accumulator.ratio_range

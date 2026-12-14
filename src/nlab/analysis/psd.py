@@ -138,15 +138,21 @@ class PsdAccumulator:
             return self.statistics
 
         total = total_raw.astype(np.float64)
-        short = short_raw.astype(np.float64)
         nonzero = total > 0.0
-        ratio = np.empty_like(total)
-        ratio.fill(np.nan)
-        np.divide(total - short, total, out=ratio, where=nonzero)
+        # Both inputs are private float copies. Reuse the short gate for
+        # the ratio. Non-positive totals remain excluded by the mask below.
+        ratio = short_raw.astype(np.float64)
+        np.subtract(total, ratio, out=ratio)
+        np.divide(ratio, total, out=ratio, where=nonzero)
 
-        energy = np.right_shift(total_raw.astype(np.uint64), self.energy_right_shift).astype(
-            np.float64
-        )
+        if total_raw.dtype == np.uint16:
+            energy = total
+            if self.energy_right_shift:
+                energy = np.right_shift(total_raw, self.energy_right_shift).astype(np.float64)
+        else:
+            energy = np.right_shift(total_raw.astype(np.uint64), self.energy_right_shift).astype(
+                np.float64
+            )
         ratio_low, ratio_high = self.ratio_range
         energy_low, energy_high = self.energy_range
         in_range = (
@@ -166,12 +172,13 @@ class PsdAccumulator:
             # valid event with Qshort=0 has ratio exactly 1, so move only
             # that endpoint into the final bin instead of reporting it as
             # outside the configured view.
-            accepted_ratio = np.minimum(
-                ratio[in_range], np.nextafter(ratio_high, ratio_low)
-            )
+            if accepted != received or ratio.ndim != 1:
+                energy = energy[in_range]
+                ratio = ratio[in_range]
+            np.minimum(ratio, np.nextafter(ratio_high, ratio_low), out=ratio)
             counts = histogram2d(
-                energy[in_range],
-                accepted_ratio,
+                energy,
+                ratio,
                 bins=(self.energy_bins, self.ratio_bins),
                 range=(self.energy_range, self.ratio_range),
             )
