@@ -27,7 +27,12 @@ from pathlib import Path
 
 import numpy as np
 
-from nlab.hardware.digitizer.iio_listmode import VDPP_ZC_CALC_SCHEMA
+from nlab.hardware.digitizer.iio_listmode import (
+    IIO_LM_EVENT_DTYPE,
+    VDPP_ZC_CALC_SCHEMA,
+    concatenate_events,
+    listmode_bytes,
+)
 
 log = logging.getLogger(__name__)
 
@@ -166,11 +171,9 @@ _CANONICAL_EVENT_DTYPE = np.dtype(
         ("zc_estimation", "<i2"),
     ]
 )
-# One batch is one 16 KiB list-mode frame (raw bytes or its event copy), so
-# this bounds writer memory to ~16 MiB per channel. The kernel ring holds only
-# eight frames; this queue is what absorbs file-system stalls (antivirus scans,
-# HDF5 chunk flushes, slow network shares) before backpressure reaches the
-# refill loop and the producer starts counting list dead time.
+# A 16 KiB list-mode frame per batch bounds queued data to ~16 MiB per
+# channel. This absorbs file-system stalls before the refill loop blocks.
+_NO_EVENTS = np.empty(0, dtype=np.uint8)
 _WRITER_QUEUE_BATCHES = 1024
 # HDF5 chunk = 8192 canonical events = 128 KiB, a good compression/IO unit.
 _HDF5_CHUNK_EVENTS = 8192
@@ -266,7 +269,7 @@ class _BufferedStructuredSink(_CaptureSink, ABC):
     def _flush_pending(self) -> None:
         if not self._pending:
             return
-        batch = self._pending[0] if len(self._pending) == 1 else np.concatenate(self._pending)
+        batch = concatenate_events(self._pending, _CANONICAL_EVENT_DTYPE)
         self._write_batch(batch)
         self._pending.clear()
         self._pending_events = 0
@@ -501,9 +504,14 @@ class McaCaptureWriter:
 
     def append(self, raw: bytes, events: np.ndarray) -> None:
         if self._mode is McaDmaOutputMode.BINARY:
-            item = _WriteBatch(raw=raw, events=np.empty(0, dtype=np.uint8))
+            item = _WriteBatch(raw=raw, events=_NO_EVENTS)
         else:
-            item = _WriteBatch(raw=b"", events=events.copy())
+            # Keep the writer independent of later caller mutations and reshapes.
+            if events.dtype == IIO_LM_EVENT_DTYPE and events.ndim == 1:
+                snapshot = np.frombuffer(listmode_bytes(events), dtype=IIO_LM_EVENT_DTYPE)
+            else:
+                snapshot = events.copy()
+            item = _WriteBatch(raw=b"", events=snapshot)
         while True:
             self._raise_if_failed()
             try:

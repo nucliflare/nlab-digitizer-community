@@ -36,7 +36,7 @@ from nlab.hardware.digitizer.dma import (
     IIOMcaDmaStreamer,
     McaEventBuffer,
 )
-from nlab.hardware.digitizer.iio_listmode import cfd_interpolation_samples
+from nlab.hardware.digitizer.iio_listmode import cfd_interpolation_samples, listmode_bytes
 from nlab.hardware.digitizer.mca_parameters import DEFAULT_PARAMETERS
 from nlab.utils.dma_converter import convert_listmode, read_file_header
 from nlab.workers.dma_workers import IIOMcaDmaWorker
@@ -75,6 +75,40 @@ def _frame(seed: int) -> np.ndarray:
     events["trapezoid_energy"] = 200 + seed
     events["timestamp"] = np.arange(1024, dtype=np.uint64) + 1000 * seed
     return events
+
+
+def test_listmode_reader_reuses_only_complete_immutable_payloads() -> None:
+    backend = object.__new__(IIODigitizerBackend)
+    raw = _frame(3).tobytes()
+    backend._listmode_only = True
+    events = backend._parse_lm_block(raw)
+    assert events.base is raw and not events.flags.writeable
+    assert listmode_bytes(events) is raw
+    for part in (events[1:], events[::-1], events[::2]):
+        assert listmode_bytes(part) == part.tobytes()
+
+    backend._listmode_only = False
+    direct = backend._parse_lm_block(raw)
+    saved = listmode_bytes(direct)
+    direct["marker"] = 0
+    assert direct.flags.owndata and saved == raw
+    assert direct.tobytes() != raw
+
+
+def test_listmode_display_batches_keep_independent_writable_records() -> None:
+    source = _frame(2)
+    display = McaEventBuffer()
+    other = McaEventBuffer()
+    display.subscribe(other)
+    display.append(source)
+    display.append(source[::2])
+    source["marker"] = 0
+    batches, _ = display.drain()
+    subscribers, _ = other.drain()
+    assert batches[0].tobytes() == _frame(2).tobytes()
+    assert batches[1].tobytes() == _frame(2)[::2].tobytes()
+    batches[0]["marker"] = 1
+    assert subscribers[0].tobytes() == _frame(2).tobytes()
 
 
 def _session_first_frame(seed: int) -> np.ndarray:

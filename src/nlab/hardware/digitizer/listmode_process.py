@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from nlab.hardware.digitizer.iio_listmode import IIO_LM_EVENT_DTYPE
+from nlab.hardware.digitizer.iio_listmode import IIO_LM_EVENT_DTYPE, listmode_bytes
 from nlab.hardware.digitizer.reader_process import (
     ChildContext,
     Pipe,
@@ -86,7 +86,7 @@ def _listmode_session(context: ChildContext, request: ListModeRequest) -> Mappin
 
         def append(self, batch: np.ndarray) -> None:
             assert events is not None
-            events.put(batch.tobytes())
+            events.put(listmode_bytes(batch))
 
     backend: IIODigitizerBackend | None = None
     streamer: IIOMcaDmaStreamer | None = None

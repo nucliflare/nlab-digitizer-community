@@ -80,8 +80,12 @@ def test_hdf5_writer_appends_events_and_embeds_configuration(tmp_path: Path) -> 
         configuration_yaml="format_version: 3\n",
         binary_header=b"",
     )
-    writer.append(b"", _events(0))
-    writer.append(b"", _events(4))
+    first = _events(0)
+    second = np.frombuffer(_events(4).tobytes(), dtype=_IIO_EVENTS)
+    writer.append(b"", first)
+    writer.append(b"", second)
+    first["timestamp"] = 0
+    second.shape = (2, 2)
     writer.close(complete=True)
 
     with h5py.File(path, "r", swmr=True) as capture:

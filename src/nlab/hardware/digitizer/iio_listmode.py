@@ -36,6 +36,36 @@ FINE_RAW_MIN = -ZC_FRACTION_SCALE
 FINE_RAW_MAX = 0
 
 
+def listmode_bytes(events: np.ndarray) -> bytes:
+    """Reuse an immutable transport block only when the view spans it in order."""
+    raw = events.base
+    if isinstance(raw, bytes) and events.flags.c_contiguous and events.nbytes == len(raw):
+        return raw
+    return events.tobytes()
+
+
+def copy_listmode_events(events: np.ndarray) -> np.ndarray:
+    """Make an independent writable batch without copying six fields separately."""
+    if events.dtype != IIO_LM_EVENT_DTYPE or events.ndim != 1 or not events.flags.c_contiguous:
+        return events.copy()
+    result = np.empty_like(events)
+    result.view(np.uint8)[:] = events.view(np.uint8)
+    return result
+
+
+def concatenate_events(
+    batches: list[np.ndarray], dtype: np.dtype[np.void] = IIO_LM_EVENT_DTYPE,
+) -> np.ndarray:
+    """Join packed records in one byte copy per batch, preserving record order."""
+    if len(batches) == 1:
+        return batches[0]
+    if not dtype.isnative or dtype.hasobject or any(
+        b.dtype != dtype or b.ndim != 1 or not b.flags.c_contiguous for b in batches
+    ):
+        return np.concatenate(batches)
+    return np.concatenate([b.view(np.uint8) for b in batches]).view(dtype)
+
+
 def cfd_valid(events: np.ndarray) -> np.ndarray:
     """Return CFD results selected by the HLS PSD-before-CFD branch order."""
     marker = events["marker"]

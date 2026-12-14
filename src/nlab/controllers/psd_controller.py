@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QWidget
 from nlab.analysis.dose_calibration import PsdDoseCalibrationSnapshot
 from nlab.analysis.psd import PsdAccumulator
 from nlab.hardware.digitizer.dma import McaEventBuffer
+from nlab.hardware.digitizer.iio_listmode import concatenate_events
 from nlab.ui.ui_psd_view import Ui_PSDView
 from nlab.views.app_events import application_event_hub
 from nlab.views.image_display import transparent_sparse_bins
@@ -279,7 +280,7 @@ class PSDController(QWidget):
             # Histogram counts are additive: one 2-D histogram over every
             # pending event replaces a full dense-matrix add per 1024-event
             # batch, which dominated at high rates or large bin counts.
-            events = batches[0] if len(batches) == 1 else np.concatenate(batches)
+            events = concatenate_events(batches)
             self._accumulator.add_events(events)
         except (TypeError, ValueError):
             log.exception("PSD ch%d: failed to analyze a DMA event batch", self._channel)

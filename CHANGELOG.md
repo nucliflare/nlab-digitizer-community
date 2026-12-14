@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The MCA list-mode reader reuses immutable frames for binary recording and
+  preview delivery. Live PSD, HDF5 and ROOT combine packed event batches with
+  fewer copies. File layouts, queue limits and drop accounting are unchanged.
+
 ## [0.9.14] — 2026-12-14
 
 ### Changed

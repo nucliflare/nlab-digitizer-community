@@ -23,7 +23,7 @@ from ..acquisition_profile import AcquisitionProfile
 from ..current_monitor import CurrentMonitorClient
 from ..device_information import DigitizerInformation, collect_device_information
 from ..dma import ScopeDmaGeometry
-from ..iio_listmode import IIO_LM_EVENT_DTYPE, VDPP_ZC_CALC_SCHEMA
+from ..iio_listmode import IIO_LM_EVENT_DTYPE, VDPP_ZC_CALC_SCHEMA, copy_listmode_events
 from ..iio_scope_stream import IiodScopeStream
 from ..iiod_stream import IiodListModeStream
 from ..mca_parameters import (
@@ -1700,7 +1700,12 @@ class IIODigitizerBackend(DigitizerBackend):
                 f"short MCA list-mode block: got {len(raw)} bytes, "
                 f"expected exactly {_LM_FRAME_BYTES}"
             )
-        return np.frombuffer(raw, dtype=_LM_EVENT_DTYPE).copy()
+        # Both transports already own the bytes after refill. Only the private
+        # reader can keep that read-only view through file and preview delivery.
+        events = np.frombuffer(raw, dtype=_LM_EVENT_DTYPE)
+        if getattr(self, "_listmode_only", False) and isinstance(raw, bytes):
+            return events
+        return copy_listmode_events(events)
 
     @staticmethod
     def _refill_lm_block(buf: iio.Buffer | IiodListModeStream) -> int:

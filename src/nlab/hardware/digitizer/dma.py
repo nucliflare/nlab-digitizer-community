@@ -29,6 +29,8 @@ from nlab.hardware.digitizer.iio_listmode import (
     MARKER_INPUT1,
     VDPP_ZC_CALC_SCHEMA,
     cfd_interpolation_samples,
+    copy_listmode_events,
+    listmode_bytes,
 )
 from nlab.hardware.digitizer.mca_capture import McaCaptureWriter, McaDmaOutputMode
 from nlab.hardware.digitizer.scope_sums import (
@@ -175,10 +177,10 @@ class ListModeStartGate:
         if not self.searching:
             self._deliver(frame)
             return
-        raw = frame.tobytes()
+        raw = listmode_bytes(frame)
         if self.first_record is None:
             self.first_record = raw[:IIO_LM_RECORD_BYTES]
-        index = _start_record_index(frame)
+        index = _start_record_index(raw)
         if index is None:
             if self.timestamp_one is None:
                 stamped = _timestamp_one_index(raw)
@@ -251,10 +253,10 @@ class ListModeStartGate:
         return None
 
 
-def _start_record_index(frame: np.ndarray) -> int | None:
+def _start_record_index(raw: bytes) -> int | None:
     # Each little-endian record is two words: bytes 0-7 (marker in the low
     # byte, then the payload) and the timestamp.
-    words = np.frombuffer(frame.tobytes(), dtype="<u8").reshape(-1, 2)
+    words = np.frombuffer(raw, dtype="<u8").reshape(-1, 2)
     payload = words[:, 0] & ~np.uint64(_LM_START_IGNORED_MARKER_BITS)
     hits = np.flatnonzero((payload == 0) & (words[:, 1] == _LM_START_TIMESTAMP))
     return int(hits[0]) if len(hits) else None
@@ -482,7 +484,7 @@ class McaEventBuffer:
         self._subscribers: list[McaEventBuffer] = []
 
     def append(self, events: np.ndarray) -> None:
-        copied = events.copy()
+        copied = copy_listmode_events(events)
         received_ns = time.monotonic_ns()
         with self._lock:
             if len(self._batches) >= self._max_batches:
@@ -560,7 +562,7 @@ def _append_mca_event_batch(
         return
     batches, lock = target
     with lock:
-        batches.append(events.copy())
+        batches.append(copy_listmode_events(events))
 
 
 def _write_file_header(
@@ -1361,7 +1363,8 @@ class IIOMcaDmaStreamer:
                     f"unexpected IIO MCA event dtype {events.dtype!r}; expected {_LM_EVENT_DTYPE!r}"
                 )
             if writer is not None:
-                writer.append(events.tobytes(), events)
+                raw = listmode_bytes(events) if output_mode is McaDmaOutputMode.BINARY else b""
+                writer.append(raw, events)
             if event_buffer is not None:
                 _append_mca_event_batch(event_buffer, events)
             frame_count += 1
