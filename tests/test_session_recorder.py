@@ -515,6 +515,29 @@ def test_replay_rejects_unknown_session_schema(tmp_path: Path) -> None:
         SessionReplay(path, verify_hashes=False)
 
 
+@pytest.mark.parametrize(
+    ("window", "gate"),
+    [({"show_roi": False}, None), ({"show_roi": True}, (100, 200)), ({}, (100, 200))],
+)
+def test_replay_respects_mca_roi_visibility_and_native_energy_bins(tmp_path, window, gate):
+    path = tmp_path / "coincidence"
+    config = {
+        "application": {
+            "main_window": window,
+            "coincidence": {"use_roi": [True, False]},
+            "channels": {"0": {"mca": {"roi": [100, 200]}}},
+        },
+        "hardware": {"channels": {
+            "0": {"mca": {"parameters": {"energy_bin": 7}}},
+            "1": {"mca": {"acquisition": {"energy_bin": 3}}},
+        }},
+    }
+    SessionRecorder(path, config).stop()
+    settings, _ = SessionReplay(path).coincidence_settings((0, 1))
+    assert (settings.roi_ch0, settings.roi_ch1) == (gate, None)
+    assert (settings.energy_bin_ch0, settings.energy_bin_ch1) == (7, 3)
+
+
 def test_replay_reports_each_recorded_coincidence_run_and_its_outcome(
     tmp_path: Path,
 ) -> None:

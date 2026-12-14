@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Coincidence no longer counts the two initial list-mode START records as
   a pair at zero delay. The correction applies to live data and replay.
   Original records are preserved in all capture formats.
+- Coincidence replay respects hidden MCA regions and reads the energy bin
+  setting from both native and older session configurations.
 
 ## [0.9.14] — 2026-12-14
 

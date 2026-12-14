@@ -467,6 +467,11 @@ class SessionReplay:
         hardware_channels = hardware.get("channels")
         hardware_channels = hardware_channels if isinstance(hardware_channels, Mapping) else {}
 
+        # Live MCAController.coincidence_roi() ignores hidden regions even
+        # though the saved control retains both endpoints and the gate toggle.
+        # Older sessions did not always record the main window's visibility.
+        window_settings = application.get("main_window")
+        hidden = isinstance(window_settings, Mapping) and window_settings.get("show_roi") is False
         use_roi_value = display.get("use_roi", [False, False])
         use_roi = (
             [bool(value) for value in use_roi_value]
@@ -483,7 +488,7 @@ class SessionReplay:
                 mca_application if isinstance(mca_application, Mapping) else {}
             )
             raw_roi = mca_application.get("roi")
-            if use_roi[index] and isinstance(raw_roi, list) and len(raw_roi) == 2:
+            if not hidden and use_roi[index] and isinstance(raw_roi, list) and len(raw_roi) == 2:
                 low, high = sorted(
                     (
                         max(0, min(16_383, round(float(raw_roi[0])))),
@@ -500,9 +505,12 @@ class SessionReplay:
             )
             mca_hardware = hardware_channel.get("mca", {})
             mca_hardware = mca_hardware if isinstance(mca_hardware, Mapping) else {}
-            acquisition = mca_hardware.get("acquisition", {})
-            acquisition = acquisition if isinstance(acquisition, Mapping) else {}
-            energy_bins.append(int(acquisition.get("energy_bin", 0)))
+            parameters = mca_hardware.get("parameters", {})
+            if not isinstance(parameters, Mapping) or "energy_bin" not in parameters:
+                parameters = mca_hardware.get("acquisition", {})  # legacy session
+            energy_bins.append(
+                int(parameters.get("energy_bin", 0)) if isinstance(parameters, Mapping) else 0
+            )
 
         window = display.get("window_ns", [-48.0, 48.0])
         if not isinstance(window, list) or len(window) != 2:
