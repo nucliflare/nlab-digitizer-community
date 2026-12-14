@@ -98,6 +98,25 @@ _SUM_FILE_FILTERS = {
 }
 
 
+def _preview_extrema(samples: np.ndarray, group_size: int) -> np.ndarray:
+    """Keep both ends and time-ordered minima/maxima within each fragment."""
+    frames, width = samples.shape
+    # Pad the last partial group with the last real sample. argmin/argmax
+    # return the first match, so no index points into the padding.
+    tail = -width % group_size
+    if tail:
+        samples = np.pad(samples, ((0, 0), (0, tail)), mode="edge")
+    groups = samples.reshape(frames, -1, group_size)
+    starts = np.arange(groups.shape[1]) * group_size
+    lows = starts + groups.argmin(axis=2)
+    highs = starts + groups.argmax(axis=2)
+    indices = np.empty((frames, 2 * len(starts) + 2), dtype=np.intp)
+    indices[:, 0], indices[:, -1] = 0, width - 1
+    indices[:, 1:-1:2] = np.minimum(lows, highs)
+    indices[:, 2:-1:2] = np.maximum(lows, highs)
+    return indices
+
+
 class CurrentMonitorController(QWidget):
     """Current monitoring from IIR, Scope waveforms, or structured periodic sums."""
 
@@ -1195,16 +1214,27 @@ class CurrentMonitorController(QWidget):
         offsets = np.arange(1 - samples_per_frame, 1, dtype=np.float64)
         offsets *= geometry.sample_period_ns
 
-        # Build the whole display in two arrays. A repeated X and a NaN Y
-        # separate fragments. Keep all raw points, including the last sample.
-        x = np.empty((len(records), samples_per_frame + 1), dtype=np.float64)
-        np.add(relative_ns[:, None], offsets, out=x[:, :-1])
-        x[:, -1] = x[:, -2]
-        x /= 1_000_000_000
         samples = np.ndarray(
             (len(records), samples_per_frame), dtype="<i2", buffer=b"".join(records),
             offset=8, strides=(geometry.frame_bytes, 2),
         )
+        # Painting a dense stepped curve can block Qt and the receiver for
+        # hundreds of ms. Limit only the live overview, never analysis, the
+        # retained raw fragments, manual zoom or the final stopped plot.
+        if sample_points > 16_384 and snapshot.active:
+            view = self._plot.getViewBox()
+            pixels = max(1024, int(view.width()))
+            group_size = math.ceil(sample_points / (2 * pixels))
+            if view.autoRangeEnabled()[0] and group_size > 3 and samples_per_frame > 4:
+                indices = _preview_extrema(samples, min(group_size, samples_per_frame))
+                samples = np.take_along_axis(samples, indices, axis=1)
+                offsets = offsets[indices]
+
+        # A repeated X and a NaN Y separate fragments even in the overview.
+        x = np.empty((len(records), samples.shape[1] + 1), dtype=np.float64)
+        np.add(relative_ns[:, None], offsets, out=x[:, :-1])
+        x[:, -1] = x[:, -2]
+        x /= 1_000_000_000
         y = np.empty_like(x)
         np.subtract(samples, zero, out=y[:, :-1], dtype=np.float64)
         y[:, -1] = np.nan
