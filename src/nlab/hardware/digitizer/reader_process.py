@@ -195,6 +195,10 @@ class Outbox:
                 self.data.close()
 
     def _flush(self, *, final: bool) -> None:
+        # A producer publishes geometry before opening its data queue. Snapshot
+        # the queue first so a concurrent open cannot overtake the geometry
+        # while send() is blocked. No extra lock or copy on the frame path.
+        data = self.data
         if self._ready and not self._ready_sent:
             self._send(("ready",))
             self._ready_sent = True
@@ -206,7 +210,6 @@ class Outbox:
             self._send(("note", key, value))
         while self._logs:
             self._send(("log", self._logs.popleft()))
-        data = self.data
         if data is not None:
             while True:
                 batch, dropped = data.take(_MESSAGE_BYTES)
