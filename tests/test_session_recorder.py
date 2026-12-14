@@ -304,6 +304,44 @@ def test_replay_rejects_tampered_finalized_member(tmp_path: Path) -> None:
         SessionReplay(path)
 
 
+@pytest.mark.parametrize("change", ["empty", "partial", "redirect"])
+def test_incomplete_hash_manifest_is_rejected(tmp_path, change):
+    path = tmp_path / "session.nlab-session"
+    SessionRecorder(path, {}).stop()
+    manifest = path / "manifest.json"
+    doc = json.loads(manifest.read_text())
+    if change == "empty":
+        doc["sha256"] = {}
+    elif change == "partial":
+        del doc["sha256"]["timeline.jsonl"]
+    else:
+        doc["files"]["timeline"] = "configuration.yaml"
+    manifest.write_text(json.dumps(doc))
+    with pytest.raises(ValueError):
+        SessionReplay(path)
+
+
+def test_recorder_timeout_remains_invalid_after_late_hash(tmp_path, monkeypatch):
+    import threading
+
+    from nlab.session import recorder
+
+    release = threading.Event()
+    hash_file = recorder._sha256
+    monkeypatch.setattr(recorder, "_sha256", lambda p: (release.wait(5), hash_file(p))[1])
+    path = tmp_path / "slow.nlab-session"
+    rec = SessionRecorder(path, {})
+    try:
+        with pytest.raises(TimeoutError):
+            rec.stop(timeout=0.25)
+    finally:
+        release.set()
+        rec._thread.join(5)
+    doc = json.loads((path / "manifest.json").read_text())
+    assert doc["integrity"] == "invalid"
+    assert "writer_stop_timeout" in doc["integrity_reasons"]
+
+
 def test_mutable_annotations_do_not_invalidate_capture_hashes(tmp_path: Path) -> None:
     path = tmp_path / "annotations.nlab-session"
     recorder = SessionRecorder(path, {})

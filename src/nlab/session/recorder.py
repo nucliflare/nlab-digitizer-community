@@ -34,6 +34,7 @@ from nlab.hardware.digitizer.dma import (
     ScopeFrameBuffer,
 )
 from nlab.hardware.digitizer.iio_listmode import IIO_LM_EVENT_DTYPE, VDPP_ZC_CALC_SCHEMA
+from nlab.hardware.digitizer.reader_process import error_info, rebuild_error
 from nlab.utils.settings_io import configuration_yaml
 
 log = logging.getLogger(__name__)
@@ -43,6 +44,9 @@ SESSION_FORMAT_VERSION = 1
 TIMELINE_FORMAT_VERSION = 1
 STREAM_FORMAT_VERSION = 1
 ANNOTATION_FORMAT_VERSION = 1
+SESSION_MEMBERS = {
+    "configuration": "configuration.yaml", "streams": "streams.h5", "timeline": "timeline.jsonl",
+}
 
 _STOP = object()
 _MCA_CHECKPOINT_DTYPE = np.dtype(
@@ -283,7 +287,8 @@ class SessionRecorder:
         self._stop_requested = threading.Event()
         self._ready = threading.Event()
         self._finished = threading.Event()
-        self._writer_error: BaseException | None = None
+        self._writer_error: dict[str, object] | None = None
+        self._manifest_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._accepting = True
         self._queue_dropped = 0
@@ -329,11 +334,15 @@ class SessionRecorder:
         )
         self._thread.start()
         if not self._ready.wait(timeout=10.0):
+            with self._state_lock:
+                self._accepting = False
+                self._integrity_reasons.add("writer_start_timeout")
             self._detach_buffers()
+            self._stop_requested.set()
             raise RuntimeError("session recorder did not initialize within 10 seconds")
         if self._writer_error is not None:
             self._detach_buffers()
-            raise RuntimeError("session recorder failed to initialize") from self._writer_error
+            raise RuntimeError("session recorder failed to initialize") from self.writer_error
 
         self._log_handler = _SessionLogHandler(self)
         logging.getLogger().addHandler(self._log_handler)
@@ -350,7 +359,7 @@ class SessionRecorder:
 
     @property
     def writer_error(self) -> BaseException | None:
-        return self._writer_error
+        return rebuild_error(self._writer_error) if self._writer_error is not None else None
 
     def record_timeline(
         self,
@@ -474,7 +483,9 @@ class SessionRecorder:
         with self._state_lock:
             if not self._accepting:
                 if self._writer_error is not None:
-                    raise RuntimeError("session recorder failed") from self._writer_error
+                    raise RuntimeError("session recorder failed") from self.writer_error
+                if self._thread.is_alive():
+                    raise TimeoutError("session recorder is still finalizing")
                 return self.directory
         if final_configuration is not None:
             self.record_timeline(
@@ -496,22 +507,21 @@ class SessionRecorder:
             pass
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
-            self._mark_invalid("writer_stop_timeout")
-            self._write_manifest(capture_complete=False, integrity="invalid")
+            with self._manifest_lock:
+                self._mark_invalid("writer_stop_timeout")
+                self._write_manifest(capture_complete=False, integrity="invalid")
             raise TimeoutError("session recorder did not stop within the timeout")
         if self._writer_error is not None:
-            raise RuntimeError("session recorder failed") from self._writer_error
+            raise RuntimeError("session recorder failed") from self.writer_error
         return self.directory
 
     def _put(self, item: object) -> None:
         with self._state_lock:
-            accepting = self._accepting
-        if not accepting:
-            return
-        try:
-            self._queue.put_nowait(item)
-        except queue.Full:
-            with self._state_lock:
+            if not self._accepting:
+                return
+            try:
+                self._queue.put_nowait(item)
+            except queue.Full:
                 self._queue_dropped += 1
                 self._integrity_reasons.add("recorder_queue_overflow")
 
@@ -541,12 +551,7 @@ class SessionRecorder:
             "integrity": "recording",
             "integrity_reasons": reasons,
             "recorder_queue_dropped": queue_dropped,
-            "files": {
-                "configuration": "configuration.yaml",
-                "annotations": "annotations.yaml",
-                "streams": "streams.h5",
-                "timeline": "timeline.jsonl",
-            },
+            "files": {**SESSION_MEMBERS, "annotations": "annotations.yaml"},
             "mutable_files": ["annotations.yaml"],
             "stream_counts": dict(sorted(self._stream_counts.items())),
             "replay": {
@@ -618,27 +623,26 @@ class SessionRecorder:
                 timeline.flush()
                 os.fsync(timeline.fileno())
 
-            with self._state_lock:
-                valid = not self._integrity_reasons
-            hashes = {
-                name: _sha256(self.directory / filename)
-                for name, filename in {
-                    "configuration.yaml": "configuration.yaml",
-                    "streams.h5": "streams.h5",
-                    "timeline.jsonl": "timeline.jsonl",
-                }.items()
-            }
-            self._write_manifest(
-                capture_complete=True,
-                integrity="verified" if valid else "invalid",
-                hashes=hashes,
-            )
+            # Hash outside all locks. The GUI may have timed out while hashing.
+            hashes = {name: _sha256(self.directory / name) for name in SESSION_MEMBERS.values()}
+            with self._manifest_lock:
+                with self._state_lock:
+                    valid = not self._integrity_reasons
+                    timed_out = bool(self._integrity_reasons & {
+                        "writer_stop_timeout", "writer_start_timeout",
+                    })
+                self._write_manifest(
+                    capture_complete=not timed_out,
+                    integrity="verified" if valid else "invalid",
+                    hashes=hashes,
+                )
         except BaseException as exc:
-            self._writer_error = exc
+            self._writer_error = error_info(exc)
             self._mark_invalid(f"writer_error:{type(exc).__name__}")
             log.exception("Session recorder writer failed")
             try:
-                self._write_manifest(capture_complete=False, integrity="invalid")
+                with self._manifest_lock:
+                    self._write_manifest(capture_complete=False, integrity="invalid")
             except Exception:
                 log.exception("Failed to update the incomplete session manifest")
         finally:
