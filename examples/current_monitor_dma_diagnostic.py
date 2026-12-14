@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """Measure the production Scope-DMA current accumulator, optionally rendering.
 
-The command changes one idle Scope channel temporarily, receives a fixed
-number of frames through the same streamer used by the application, prints a
+The command changes one idle Scope channel temporarily, runs a timed or fixed-size
+capture through the same streamer used by the application, prints a
 JSON counter snapshot, and restores the original Scope settings.
 
 Example::
@@ -24,9 +24,10 @@ from nlab.hardware.digitizer import Digitizer
 from nlab.hardware.digitizer.current_monitor import (
     ScopeCurrentAccumulator,
     ScopeCurrentRuntime,
+    ScopeCurrentSnapshot,
 )
 from nlab.hardware.digitizer.dma import IIOScopeDmaStreamer
-from nlab.hardware.digitizer.scope import TriggerMode
+from nlab.hardware.digitizer.scope import SCOPE_DATAPATH_CLOCK_PERIOD_NS, TriggerMode
 
 
 @dataclass(frozen=True)
@@ -35,28 +36,55 @@ class Options:
     channel: int
     frame_samples: int
     gap_cycles: int
-    frames: int
+    frames: int | None
     bin_width_ms: int
     render_fps: int
+    duration_s: int | None = None
+
+
+def _grid_rates(snapshot: ScopeCurrentSnapshot) -> tuple[float, float | None]:
+    """Report nominal and measured MB/s over all timestamp intervals."""
+    if snapshot.runtime is None or snapshot.geometry is None:
+        raise ValueError("missing Scope session geometry or timing")
+    interval_ns = snapshot.runtime.expected_interval_ticks * SCOPE_DATAPATH_CLOCK_PERIOD_NS
+    nominal = 1_000 * snapshot.geometry.frame_bytes / interval_ns
+    intervals = snapshot.received_frames - 1
+    if intervals < 1 or snapshot.off_grid_intervals or snapshot.protocol_errors:
+        return nominal, None
+    # The first frame supplies the time origin. Every skipped opportunity
+    # extends the time span by one period without adding payload.
+    return nominal, nominal * intervals / (intervals + snapshot.skipped_opportunities)
 
 
 def _capture(
     streamer: IIOScopeDmaStreamer,
     accumulator: ScopeCurrentAccumulator,
-    frames: int,
+    frames: int | None,
     render_fps: int,
     channel: int,
+    duration_s: int | None = None,
 ) -> tuple[int, int]:
     """Capture synchronously or render production snapshots on the main thread."""
     stop_event = threading.Event()
+
+    def stream() -> int:
+        timer = threading.Timer(duration_s, stop_event.set) if duration_s else None
+        try:
+            return streamer.stream_to_file(
+                None,
+                stop_event,
+                n_frames=frames,
+                on_ready=timer.start if timer else None,
+                current_accumulator=accumulator,
+            )
+        finally:
+            if timer is not None:
+                timer.cancel()
+                if timer.ident is not None:
+                    timer.join()
+
     if not render_fps:
-        captured = streamer.stream_to_file(
-            None,
-            stop_event,
-            n_frames=frames,
-            current_accumulator=accumulator,
-        )
-        return captured, 0
+        return stream(), 0
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
@@ -81,12 +109,7 @@ def _capture(
 
     def receive() -> None:
         try:
-            result["frames"] = streamer.stream_to_file(
-                None,
-                stop_event,
-                n_frames=frames,
-                current_accumulator=accumulator,
-            )
+            result["frames"] = stream()
         except BaseException as exc:
             # Do not retain a traceback that may retain a native IIO buffer.
             result["error"] = f"{type(exc).__name__}: {exc}"
@@ -132,6 +155,10 @@ def _capture(
 
 def run(options: Options) -> dict[str, object]:
     """Run one accumulation-only session and return JSON-safe diagnostics."""
+    if (options.frames is None) == (options.duration_s is None):
+        raise ValueError("specify either a frame count or a duration")
+    if options.duration_s is not None and not 0 < options.duration_s <= threading.TIMEOUT_MAX:
+        raise ValueError("invalid capture duration")
     digitizer = Digitizer.from_iio(options.channel, options.uri, with_ids=False)
     scope = digitizer.scope
     streamer = digitizer.scope_dma
@@ -186,6 +213,7 @@ def run(options: Options) -> dict[str, object]:
             options.frames,
             options.render_fps,
             options.channel,
+            options.duration_s,
         )
         stopped_ns = time.perf_counter_ns()
         snapshot = accumulator.snapshot(now_ns=stopped_ns)
@@ -197,6 +225,7 @@ def run(options: Options) -> dict[str, object]:
             raise RuntimeError("not every validated frame reached scientific accumulation")
 
         elapsed_s = (stopped_ns - started_ns) / 1_000_000_000
+        nominal_rate, measured_rate = _grid_rates(snapshot)
         runtime = asdict(snapshot.runtime) if snapshot.runtime is not None else None
         mean = (
             snapshot.analyzed_raw_sum / snapshot.analyzed_sample_count
@@ -207,6 +236,9 @@ def run(options: Options) -> dict[str, object]:
             "uri": options.uri,
             "channel": options.channel,
             "requested_frames": options.frames,
+            "requested_duration_s": options.duration_s,
+            "nominal_payload_MB_s": nominal_rate,
+            "grid_payload_MB_s": measured_rate,
             "captured_frames": captured,
             "elapsed_s": elapsed_s,
             "whole_run_fps": captured / elapsed_s,
@@ -265,7 +297,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--channel", type=int, choices=(0, 1), default=0)
     parser.add_argument("--frame-samples", type=int, default=8000)
     parser.add_argument("--gap-cycles", type=int, default=12500)
-    parser.add_argument("--frames", type=int, default=100000)
+    limit = parser.add_mutually_exclusive_group()
+    limit.add_argument("--frames", type=int, default=100000)
+    limit.add_argument("--duration-s", type=int, help="seconds from stream readiness to STOP")
     parser.add_argument("--bin-width-ms", type=int, default=100)
     parser.add_argument(
         "--render-fps",
@@ -280,6 +314,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--gap-cycles must be non-negative")
     if args.frames <= 0:
         parser.error("--frames must be positive")
+    if args.duration_s is not None and not 0 < args.duration_s <= threading.TIMEOUT_MAX:
+        parser.error("--duration-s must be a positive, supported timer interval")
     if not 0 <= args.render_fps <= 30:
         parser.error("--render-fps must be 0..30")
     options = Options(
@@ -287,7 +323,8 @@ def main(argv: list[str] | None = None) -> int:
         channel=args.channel,
         frame_samples=args.frame_samples,
         gap_cycles=args.gap_cycles,
-        frames=args.frames,
+        frames=args.frames if args.duration_s is None else None,
+        duration_s=args.duration_s,
         bin_width_ms=args.bin_width_ms,
         render_fps=args.render_fps,
     )

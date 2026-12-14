@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Timed Scope and MCA list-mode diagnostics compare throughput with and
+  without live rendering. The MCA tool can verify a recording after STOP.
+
 ### Changed
 
 - The MCA list-mode reader reuses immutable frames for binary recording and

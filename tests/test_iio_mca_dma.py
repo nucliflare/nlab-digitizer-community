@@ -616,6 +616,20 @@ def test_iio_streamer_writes_versioned_frames_and_preserves_tail(tmp_path: Path)
     }
 
 
+def test_listmode_diagnostic_verifies_the_closed_capture(tmp_path: Path) -> None:
+    from examples.mca_listmode_dma_diagnostic import _verify
+
+    path = tmp_path / "run.bin"
+    stop = threading.Event()
+    count = IIOMcaDmaStreamer(_FakeBackend(stop), 0).stream_events(stop, filepath=path)
+    assert _verify(path, 0, count) == hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("r+b") as output:
+        output.seek(-1, 2)
+        output.write(b"\xff")
+    with pytest.raises(ValueError, match="checksum"):
+        _verify(path, 0, count)
+
+
 def test_binary_sidecar_checksum_comes_from_writer_not_a_reread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

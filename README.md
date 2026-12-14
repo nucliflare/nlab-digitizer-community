@@ -166,6 +166,30 @@ checked, every run also writes its own complete list-mode file beside it
 The [acquisition guide](https://github.com/nucliflare/nlab-digitizer-community/wiki/acquisition_workflows)
 covers recording and advanced workflows.
 
+### Measure DMA throughput from source
+
+Use an idle channel and replace the example IP with your board's address.
+**MCA START resets the previous accumulation.** Configure MCA for your signal
+first. The Scope tool temporarily selects periodic capture and restores its
+settings on exit. Both commands use channel 0 by default.
+
+```bash
+uv run python examples/current_monitor_dma_diagnostic.py --host 192.168.10.128 --duration-s 30
+uv run python examples/mca_listmode_dma_diagnostic.py --host 192.168.10.128 --duration-s 30 --output run.bin
+```
+
+- Repeat Scope with `--render-fps 10` to measure the Current widget. Compare
+  `grid_payload_MB_s` with `nominal_payload_MB_s` and check `skipped_opportunities`.
+  The grid rate needs at least two frames and valid timestamp intervals.
+- Repeat MCA with a new filename and `--render-psd` to include live PSD. Enable
+  Charge Comparison first. Check `continuity_valid`, the change in
+  `list_deadtime_raw` and any `preview_drops` separately. The tool verifies the
+  closed file against its sidecar and SHA-256. Omit `--output` for online only.
+
+Both widgets render offscreen by default. Allow time for STOP to drain the
+remaining frames. For a 30-minute test use `--duration-s 1800` and check free
+space first. A 32 MB/s recording needs about 58 GB.
+
 ## Help and examples
 
 - **Built-in help:** Open **Help → User Guide…** for the searchable, offline
