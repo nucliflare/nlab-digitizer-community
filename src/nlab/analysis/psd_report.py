@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import numpy as np
 from matplotlib import colormaps
@@ -41,6 +41,7 @@ from nlab.analysis.psd_energy_fom import (
     write_energy_fom_csv,
 )
 from nlab.analysis.psd_fom import PsdFomFit
+from nlab.analysis.report_assets import _figure_png, _load_logo
 
 _EWT_URL = "https://ewt.tech"
 _REPORT_SUFFIX = "_psd_report"
@@ -1020,32 +1021,6 @@ def _spectra_figure(request: PsdReportRequest, projection: _ProjectionData) -> B
     axis.grid(alpha=0.2)
     axis.legend(loc="best")
     return _figure_png(figure)
-
-
-def _figure_png(figure: Figure) -> BytesIO:
-    FigureCanvasAgg(figure)
-    output = BytesIO()
-    figure.savefig(output, format="png", dpi=150, facecolor="white")
-    output.seek(0)
-    return output
-
-
-def _load_logo() -> bytes:
-    source_logo = Path(__file__).resolve().parents[3] / "resources" / "ewt.png"
-    if source_logo.is_file():
-        return source_logo.read_bytes()
-    try:
-        from PySide6.QtCore import QFile, QIODevice
-
-        resource = QFile(":/ewt.png")
-        if resource.open(QIODevice.OpenModeFlag.ReadOnly):
-            try:
-                return cast(bytes, resource.readAll().data())
-            finally:
-                resource.close()
-    except ImportError:
-        pass
-    raise OSError("The EWT logo resource is unavailable")
 
 
 def _draw_page_footer(canvas: Any, document: Any) -> None:
