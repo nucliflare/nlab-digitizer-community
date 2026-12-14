@@ -118,8 +118,10 @@ class McaRunSummary:
             detail += f"; DMA fault {fault}"
         completed = self.diagnostics.get("completed_frames")
         streamed = self.diagnostics.get("streamed_frames")
-        if completed is not None and streamed is not None and completed != streamed:
-            detail += f"; frame mismatch {streamed}/{completed}"
+        if completed is not None and streamed is not None:
+            received = int(str(streamed)) + stale
+            if int(str(completed)) != received:
+                detail += f"; frame mismatch {received}/{completed}"
         if self.error:
             detail += f"; {self.error}"
         if self.metadata_error:

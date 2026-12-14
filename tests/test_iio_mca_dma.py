@@ -940,6 +940,21 @@ class _FakeCarryOverBackend(_FakeBackend):
         return len(frames)
 
 
+def test_failed_baseline_neither_opens_file_nor_arms(monkeypatch, tmp_path):
+    import nlab.hardware.digitizer.dma as dma
+
+    stop = threading.Event()
+    backend = _FakeCarryOverBackend(stop, [], [])
+    backend.get_mca_dma_deadtime_baseline = Mock(side_effect=OSError("baseline"))
+    backend.start_mca_dma_capture = Mock()
+    writer = Mock()
+    monkeypatch.setattr(dma, "McaCaptureWriter", writer)
+    with pytest.raises(OSError, match="baseline"):
+        IIOMcaDmaStreamer(backend, 0).stream_events(stop, tmp_path / "capture.bin")
+    writer.assert_not_called()
+    backend.start_mca_dma_capture.assert_not_called()
+
+
 def test_frames_before_the_start_record_are_discarded(tmp_path: Path) -> None:
     stop_event = threading.Event()
     stale = [_frame(7), _frame(8)]
@@ -962,6 +977,11 @@ def test_frames_before_the_start_record_are_discarded(tmp_path: Path) -> None:
     assert metadata["stale_frames_discarded"] == 2
     assert metadata["driver_completed_frames"] == 4
     assert metadata["continuity_valid"] is True
+    from nlab.hardware.digitizer.mca_capture import McaDmaOutputMode, McaRunSummary
+
+    summary = McaRunSummary(0, McaDmaOutputMode.BINARY, output, "", "", 1, 2048,
+                            "verified", diagnostics)
+    assert "frame mismatch" not in summary.status_text()
 
 
 @pytest.mark.parametrize("marker", [0x40, 0x80, 0xC0])

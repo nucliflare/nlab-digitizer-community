@@ -804,7 +804,9 @@ class IIOScopeDmaStreamer:
         writer_ready = threading.Event()
         writer_failed = threading.Event()
         queue_backpressure_reported = threading.Event()
-        writer_errors: list[BaseException] = []
+        from .reader_process import error_info, rebuild_error
+
+        writer_errors: list[dict[str, object]] = []
         written_frames: list[int] = [0]
 
         def writer() -> None:
@@ -837,7 +839,7 @@ class IIOScopeDmaStreamer:
                         if on_progress is not None:
                             on_progress(total_bytes)
             except BaseException as exc:
-                writer_errors.append(exc)
+                writer_errors.append(error_info(exc))
                 writer_failed.set()
                 writer_ready.set()
                 # A writer can fail while the producer is blocked in refill.
@@ -861,7 +863,7 @@ class IIOScopeDmaStreamer:
 
         def raise_writer_error() -> None:
             if writer_failed.is_set():
-                raise writer_errors[0]
+                raise rebuild_error(writer_errors[0])
 
         def enqueue_record(record: bytes | object) -> bool:
             """Queue a record, noticing a dead writer while backpressured."""
@@ -1329,6 +1331,11 @@ class IIOMcaDmaStreamer:
         provenance_reader = getattr(self._backend, "mca_capture_provenance", None)
         provenance = provenance_reader() if callable(provenance_reader) else {}
 
+        # PetaLinux cde5fe1, L2: list_deadtime_raw survives arm and START.
+        # Read it before allocating a writer so a failed read owns no file/thread.
+        baseline_reader = getattr(self._backend, "get_mca_dma_deadtime_baseline", None)
+        deadtime_before = int(baseline_reader()) if callable(baseline_reader) else None
+
         if filepath is not None:
             writer = McaCaptureWriter(
                 path=filepath,
@@ -1410,14 +1417,6 @@ class IIOMcaDmaStreamer:
                     "message": str(error),
                 })
                 failure.add_note(f"{phase}: {error}")
-
-        # list_deadtime_raw is not reset by arm or START (L2): an earlier
-        # session's value can persist. Only a change during this session is
-        # this session's loss (PetaLinux cde5fe1 user-api.md, list mode).
-        deadtime_before: int | None = None
-        baseline_reader = getattr(self._backend, "get_mca_dma_deadtime_baseline", None)
-        if callable(baseline_reader):
-            deadtime_before = int(baseline_reader())
 
         try:
             # Backend readiness is a hardware lifecycle boundary, not merely
