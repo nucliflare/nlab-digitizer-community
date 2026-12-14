@@ -88,9 +88,16 @@ Binary IIO list mode additionally writes:
   and continuity result;
 - the format-independent `.run.json` summary.
 
-The converter authenticates the JSON sidecar against the NDMA SHA-256 before
-copying its diagnostics into HDF5. Do not separate or rename sidecars without
-preserving their relationship to the capture.
+The converter checks the SHA-256 and frame geometry in the JSON sidecar
+against the NDMA file before publishing the result. Keep the two files
+together. The hash detects mismatched data and does not authenticate the
+origin of the metadata.
+
+The measurement configuration records the producer identity separately from
+the selected client decoder. A declared unsupported record schema permits raw
+capture only. An unknown declaration leaves the existing default interpretation
+unverified. Session recordings store this information by flat channel in
+`mca_producers` and the corresponding HDF5 list-mode groups.
 
 ## Continuity semantics
 
@@ -119,8 +126,10 @@ current application reads but does not create this format.
 ## Conversion
 
 Use **File → Convert Binary to HDF5...** for NDMA data. Conversion validates
-the header and full-record alignment; IIO list-mode conversion also validates
-complete 1,024-record frames and authenticated metadata when present.
+the header and full-record alignment. IIO list-mode conversion also validates
+complete 1,024-record frames and checks metadata when present. HDF5 conversion
+reads and hashes blocks in one pass on a worker thread. Use a new destination.
+Cancellation discards the temporary output.
 
 Converted Scope HDF5 contains:
 

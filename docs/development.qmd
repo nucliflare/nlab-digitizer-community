@@ -34,9 +34,9 @@ $env:QT_QPA_PLATFORM = "offscreen"
 uv run pytest
 ```
 
-Use focused pytest, Ruff, and mypy checks for changed modules. The repository
-contains pre-existing global lint and strict-mypy debt; unrelated findings are
-not a reason to rewrite neighbouring interfaces.
+Run focused tests during development, then run the full suite, `uv run ruff
+check .` and `uv run mypy src/nlab`. GitHub pull requests run the checks on
+Windows and Ubuntu. Packaging and release steps are skipped for pull requests.
 
 Important focused DMA tests include:
 

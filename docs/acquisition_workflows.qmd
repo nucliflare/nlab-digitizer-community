@@ -145,7 +145,16 @@ are present. Global diagnostics cover board-wide sensors and shared trigger
 state. Optional Modbus instruments are discovered through the configured
 ser2net bridge.
 
-The application performs safe acquisition and power-supply shutdown on close.
+**Reconnect Device** commands OFF on each HV channel it reopens. Reverting to
+the previous workspace after a later connection failure keeps those channels
+inhibited. If the zero command fails, retry OFF and check the readback. OFF
+does not confirm discharge. Use ON explicitly to resume output.
+
+When loading a multi-board hardware configuration, use the same addresses,
+ports and channel order as the saved workspace. Check the reported channel if
+a device rejects a write. Earlier channels may already have changed.
+
+The application requests acquisition and power-supply shutdown on close.
 Scripts that enable HV must provide their own `finally` cleanup and must not
 assume that closing a DPP-only connection controls an external supply.
 

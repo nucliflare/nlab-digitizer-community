@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Dense live Current previews keep time-ordered minima and maxima, fragment
+  endpoints and gaps. Zoom and stopped views show the full retained samples.
+  The accumulator and capture still receive every validated frame.
+- Binary-to-HDF5 conversion runs in a cancellable background thread and hashes
+  the source while streaming complete blocks. Existing output files are protected.
+- Stopping session recording from the menu keeps Qt responsive while the
+  writer drains accepted data and computes the final file hashes.
+- Hardware settings are checked across channels and against the saved digitizer
+  order before writes. Numeric YAML channel keys are accepted.
+
+### Fixed
+
+- Reconnecting a channel inhibits HV even on rollback. An unconfirmed OFF can
+  be retried. Loading compensation settings applies the complete group together.
+- Scope sends geometry before its first display batch. Remote MCA clients keep
+  finite transport timeouts. MCA diagnostics count discarded stale frames.
+- List-mode sidecars are protected from collisions. Captures and sessions retain
+  producer declarations separately from the decoder. Offline decoding rejects
+  explicitly unsupported schemas. Timing validation follows the recorded board.
+- Replay checks the complete set of immutable session members. A late writer
+  completion cannot turn a timed-out session into a valid recording.
+- Spectrum arithmetic checks ordinate units and avoids applying elapsed-time
+  normalization twice to count rates.
+- Shutdown and diagnostic scripts release other open transports after an error.
+
 ## [0.9.13] — 2026-12-10
 
 Current periodic sums run on Scope IP125 firmware, whose packets carry twice

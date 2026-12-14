@@ -262,6 +262,14 @@ than 30 Hz, and paints the waveform at 2 Hz. A slow display can replace preview
 frames, but it does not remove already received samples from the scientific
 accumulator.
 
+For dense live waveforms above 16,384 points, the auto-ranged overview can
+draw only the minimum and maximum of each short group in time order. It keeps
+their original timestamps, both ends of each fragment and the breaks between
+fragments. Zooming the time axis restores all retained points on the next plot
+update. The stopped view always shows the complete retained fragments.
+This display optimization leaves the recorder and the sample-weighted bins
+unchanged.
+
 With the qualified IP122 periodic layout, each transported waveform word is
 already the FPGA-provided mean of four ADC samples and represents 8 ns. The
 client performs no additional waveform averaging and cannot reconstruct the

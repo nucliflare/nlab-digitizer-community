@@ -80,6 +80,16 @@ the original colours). The choice applies the next time the application starts;
 Choose **Offline / Replay Mode** to explore analysis tools without a board.
 Use **Connection → Connect…** when you want to connect later.
 
+**Reconnect Device** stops measurements and commands each reconnected HV
+channel OFF. This also applies to channels reopened before a later step fails.
+If the PSU shows an unconfirmed OFF, retry OFF and check the readback. A zero
+command does not establish that the module has discharged. Only an explicit
+**ON** re-enables output after OFF.
+
+When loading hardware settings, match the saved board addresses, ports and
+channel order. The application checks channel settings before starting writes.
+If a device fails during a write, check the earlier channels before retrying.
+
 ## Start Scope and MCA
 
 ### View pulses with Scope
@@ -105,14 +115,20 @@ hardware.
 
 For a first measurement, use the live viewers before enabling DMA recording.
 DMA capture (Scope waveforms, Current periodic sums and MCA list mode) runs in
-its own background process, so a busy display cannot slow the reader. Over a
-network connection the Scope and list-mode readers ask the board for up to 64
+its own background process. Exact analysis can still slow acquisition if its
+queue fills. Over a network connection the Scope and list-mode readers ask the
+board for up to 64
 complete frames at a time and keep the next request waiting. If the
 application closes unexpectedly during a capture, that process still stops the
 acquisition and completes the file. **Stop** keeps receiving the frames the
 hardware had already accepted until the stream goes quiet, so a recording keeps its
 tail; data left over from an interrupted earlier session is detected and discarded
 at the start of the next one.
+
+The **Current** waveform overview draws peaks and troughs for dense live data.
+Zoom in or stop to see every sample in the retained fragments. This changes
+only drawing. Watch the skipped-period count as well as the received frame rate.
+
 Current periodic sums record to a compact binary `.bin` file (default) or to
 HDF5 (`.h5`), in the measurement folder from General Settings. Leave the
 filename blank for `ch0_current_<timestamp>.bin` on Start, or enter your own
@@ -125,6 +141,14 @@ as given. To add the start time to it as well, check **Settings > General Settin
 Acquisition files > Add the start time to chosen file names**: `detector.bin` then
 records as `detector_20261123_101500.bin`, and an existing file is never replaced.
 In a series the run number follows the time (`detector_20261123_101500_001.bin`).
+
+Keep the YAML and JSON files with each binary recording. Use **File → Convert
+Binary to HDF5** to convert in the background. Choose a new destination. You
+can cancel the operation without publishing a partial HDF5 file.
+
+**Stop Session Recording** detaches the recorder from incoming data and lets
+the writer finish the session in the background. Wait for the finalization
+message before moving the folder, starting a new session or opening replay.
 
 ### Repeat a measurement
 
