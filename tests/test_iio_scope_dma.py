@@ -776,6 +776,25 @@ def test_scope_converter_uses_int16_sample_count(tmp_path: Path) -> None:
         np.testing.assert_array_equal(h5["time_ns"][:], [0, 2, 4, 6])
 
 
+def test_hdf5_conversion_never_truncates_input_or_wrong_kind(tmp_path):
+    from nlab.hardware.digitizer.dma import _file_header_bytes
+    from nlab.utils.dma_converter import convert_listmode
+
+    source = tmp_path / "input.bin"
+    dst = tmp_path / "export.h5"
+    _write_scope_file(source, frames=2)
+    original = source.read_bytes()
+    with pytest.raises(ValueError):
+        convert_scope(source, source)
+    assert source.read_bytes() == original
+    with pytest.raises(ValueError):
+        convert_listmode(source, dst)
+    source.write_bytes(_file_header_bytes(0, 8, version=99) + bytes(16))
+    with pytest.raises(ValueError, match="version"):
+        convert_scope(source, dst)
+    assert not dst.exists()
+
+
 def test_scope_converter_rejects_partial_frame(tmp_path: Path) -> None:
     source = tmp_path / "partial.bin"
     destination = tmp_path / "partial.h5"

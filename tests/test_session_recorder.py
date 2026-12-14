@@ -281,6 +281,30 @@ def test_session_records_streams_and_replays_mca_deterministically(tmp_path: Pat
     assert coincidence_intervals[0][1] is not None
 
 
+def test_session_keeps_each_producer_declaration_separate_from_decoder(tmp_path):
+    publishers = {0: McaEventBuffer(), 2: McaEventBuffer()}
+    schema = "vdpp-zc-calc-q2.14-v1"
+    identities = {
+        "0": {"record_schema": "unknown", "record_schema_source": "unknown",
+              "qualified_record_schema": schema, "decoder_selection": "unverified"},
+        "2": {"record_schema": schema, "record_schema_source": "deployment",
+              "qualified_record_schema": schema},
+    }
+    path = tmp_path / "session"
+    recorder = SessionRecorder(path, {"mca_producers": identities}, mca_event_buffers=publishers)
+    for publisher in publishers.values():
+        publisher.append(_events())
+    recorder.stop()
+    manifest = json.loads((path / "manifest.json").read_text())
+    assert manifest["replay"]["mca_producers"] == identities
+    with h5py.File(path / "streams.h5") as h5:
+        for ch, expected in identities.items():
+            attrs = h5[f"mca/ch{ch}/list_mode"].attrs
+            assert attrs["record_schema"] == expected["record_schema"]
+            assert attrs["record_schema_source"] == expected["record_schema_source"]
+            assert attrs["client_record_schema"] == schema
+
+
 def test_existing_session_directory_is_never_overwritten(tmp_path: Path) -> None:
     path = tmp_path / "existing.nlab-session"
     path.mkdir()
@@ -302,6 +326,95 @@ def test_replay_rejects_tampered_finalized_member(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="integrity check failed"):
         SessionReplay(path)
+
+
+@pytest.mark.parametrize("change", ["empty", "partial", "redirect"])
+def test_incomplete_hash_manifest_is_rejected(tmp_path, change):
+    path = tmp_path / "session.nlab-session"
+    SessionRecorder(path, {}).stop()
+    manifest = path / "manifest.json"
+    doc = json.loads(manifest.read_text())
+    if change == "empty":
+        doc["sha256"] = {}
+    elif change == "partial":
+        del doc["sha256"]["timeline.jsonl"]
+    else:
+        doc["files"]["timeline"] = "configuration.yaml"
+    manifest.write_text(json.dumps(doc))
+    with pytest.raises(ValueError):
+        SessionReplay(path)
+
+
+def test_gui_stop_detaches_subscribers_without_waiting_for_hashes(tmp_path, monkeypatch, qtbot):
+    import threading
+    from unittest.mock import Mock
+
+    from nlab.session import recorder
+    from tests._controller_harness import _bare_controller
+
+    hashing, release = threading.Event(), threading.Event()
+    hash_file = recorder._sha256
+
+    def blocked_hash(path):
+        hashing.set()
+        if not release.wait(10):
+            raise AssertionError("session stop waited for hashing on the GUI thread")
+        return hash_file(path)
+
+    monkeypatch.setattr(recorder, "_sha256", blocked_hash)
+    window = _bare_controller()
+    window.configuration_document = Mock(return_value={})
+    mca = Mock()
+    window._mca_controllers = [mca]
+    path = tmp_path / "async.nlab-session"
+    rec = SessionRecorder(path, {})
+    window._session_recorder = rec
+    app = Mock(
+        _controller=window, _closing=False, _offline=False,
+        _connection_busy=False, _modbus_refresh_running=False,
+    )
+    app._on_stop_session_recording = lambda: MainAppWindow._on_stop_session_recording(app)
+    try:
+        app._on_stop_session_recording()
+        # Synchronize only with the writer here. Pumping the global Qt queue
+        # can run unrelated deferred widget destruction before this assertion.
+        assert hashing.wait(5)
+        assert not rec.finished
+        assert not rec.is_recording
+        assert window.session_finalizing
+        mca.set_session_capture_enabled.assert_called_once_with(False)
+        app.ui.actionStopSessionRecording.setEnabled.assert_called_with(False)
+        app.ui.actionStartSessionRecording.setEnabled.assert_called_with(False)
+        with pytest.raises(RuntimeError, match="already active"):
+            window.start_session_recording(tmp_path / "second")
+    finally:
+        release.set()
+        rec._thread.join(5)
+    assert rec.finished
+    qtbot.waitUntil(lambda: not window.session_finalizing)
+    app.ui.actionStartSessionRecording.setEnabled.assert_called_with(True)
+    assert SessionReplay(path).integrity == "verified"
+
+
+def test_recorder_timeout_remains_invalid_after_late_hash(tmp_path, monkeypatch):
+    import threading
+
+    from nlab.session import recorder
+
+    release = threading.Event()
+    hash_file = recorder._sha256
+    monkeypatch.setattr(recorder, "_sha256", lambda p: (release.wait(5), hash_file(p))[1])
+    path = tmp_path / "slow.nlab-session"
+    rec = SessionRecorder(path, {})
+    try:
+        with pytest.raises(TimeoutError):
+            rec.stop(timeout=0.25)
+    finally:
+        release.set()
+        rec._thread.join(5)
+    doc = json.loads((path / "manifest.json").read_text())
+    assert doc["integrity"] == "invalid"
+    assert "writer_stop_timeout" in doc["integrity_reasons"]
 
 
 def test_mutable_annotations_do_not_invalidate_capture_hashes(tmp_path: Path) -> None:

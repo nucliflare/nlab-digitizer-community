@@ -126,6 +126,31 @@ def test_periodic_sums_are_analysed_in_the_gui_process(monkeypatch: Any) -> None
     assert backend.adopted == [False]
 
 
+def test_opening_data_while_sending_a_log_never_overtakes_geometry():
+    from nlab.hardware.digitizer.reader_process import Outbox
+
+    entered, release = threading.Event(), threading.Event()
+    messages = []
+
+    class Pipe:
+        def send(self, message):
+            if message[0] == "log":
+                entered.set()
+                release.wait(5)
+            messages.append(message[0])
+
+    outbox = Outbox(Pipe())
+    try:
+        outbox.log({"msg": "arming"})
+        assert entered.wait(2)
+        outbox.note("geometry", "layout")
+        outbox.open_data(max_items=4, lossless=True).put((b"record", 1))
+    finally:
+        release.set()
+        outbox.finish(("finished", {}))
+    assert messages == ["log", "note", "data", "finished"]
+
+
 def test_lossless_queue_blocks_the_producer_until_drained() -> None:
     queue = DataQueue(max_items=2, lossless=True, wake=threading.Event())
     queue.put(b"a")

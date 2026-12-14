@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
@@ -18,13 +19,16 @@ from typing import Any, cast
 import yaml
 
 from nlab.acquisition_policy import MCA_FIXED_LOW_PASS_PRESET
+from nlab.hardware.digitizer.acquisition_profile import AcquisitionProfile
 from nlab.hardware.digitizer.hv import HV_PARAMETER_SPECS, HVParam, HVSupply
 from nlab.hardware.digitizer.mca import MultiChannelAnalyzer
 from nlab.hardware.digitizer.mca_parameters import validate_document
 from nlab.hardware.digitizer.scope import (
+    PARAMETER_SPECS,
     SCOPE_ADC_SAMPLE_PERIOD_NS,
     SCOPE_DATAPATH_CLOCK_PERIOD_NS,
     Scope,
+    ScopeParam,
     TriggerMode,
 )
 
@@ -47,6 +51,15 @@ def read_configuration(path: Path) -> dict[str, Any]:
 def migrate_configuration(settings: Mapping[str, Any]) -> dict[str, Any]:
     """Return a current-schema copy of a complete settings document."""
     migrated = deepcopy(dict(settings))
+    for section in ("hardware", "application"):
+        parent = migrated.get(section)
+        if not isinstance(parent, dict) or not isinstance(parent.get("channels"), dict):
+            continue
+        channels = parent["channels"]
+        normalized = {str(key): value for key, value in channels.items()}
+        if len(normalized) != len(channels):
+            raise ValueError(f"duplicate channel keys in {section}")
+        parent["channels"] = normalized
     if "hardware" not in migrated or migrated.get("format_version") != 3:
         return migrated
 
@@ -144,20 +157,53 @@ def _mapping(parent: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def channel_entry(settings: Mapping[str, Any], channel: int) -> dict[str, Any] | None:
-    """Find a hardware channel, accepting YAML string or integer keys."""
-    channels = _mapping(_mapping(settings, "hardware"), "channels")
-    value = channels.get(str(channel))
+def validate_channel_topology(
+    settings: Mapping[str, Any], endpoints: list[tuple[str, int, int]],
+) -> None:
+    """A flat channel number can identify a different supply after a reconnect."""
+    connection = _mapping(settings, "connection")
+    saved = connection.get("digitizers")
+    if not endpoints and saved == []:
+        # A transport-free workspace has display channels but no board addresses.
+        return
+    if saved is None:
+        if len(endpoints) > 1:
+            raise ValueError("Missing channel topology for a multi-digitizer workspace")
+        return  # Historical single-board files can be used on another device.
+    expected = [
+        {"id": f"D{i}", "ip": host, "port": port, "channels": count}
+        for i, (host, port, count) in enumerate(endpoints, 1)
+    ]
+    addresses = [
+        f"D{i}:CH{channel}" for i, (_, _, count) in enumerate(endpoints, 1)
+        for channel in range(count)
+    ]
+    topology = {str(i): label for i, label in enumerate(addresses)}
+    if saved != expected or connection.get("channel_topology") != topology:
+        raise ValueError(
+            "Saved digitizer topology differs from the connected boards. "
+            "Check address, port and channel order before loading hardware settings."
+        )
+
+
+def _channel_entry(
+    settings: Mapping[str, Any], section: str, channel: int,
+) -> dict[str, Any] | None:
+    """Accept both string and integer YAML keys, including unmigrated input."""
+    channels: Mapping[Any, Any] = _mapping(_mapping(settings, section), "channels")
+    value = channels.get(str(channel), channels.get(channel))
     return dict(value) if isinstance(value, Mapping) else None
+
+
+def channel_entry(settings: Mapping[str, Any], channel: int) -> dict[str, Any] | None:
+    return _channel_entry(settings, "hardware", channel)
 
 
 def channel_application_entry(
     settings: Mapping[str, Any],
     channel: int,
 ) -> dict[str, Any] | None:
-    channels = _mapping(_mapping(settings, "application"), "channels")
-    value = channels.get(str(channel))
-    return dict(value) if isinstance(value, Mapping) else None
+    return _channel_entry(settings, "application", channel)
 
 
 def collect_channel_hardware(
@@ -255,15 +301,8 @@ def _apply_time_ns(
 
 def _apply_mca(mca: MultiChannelAnalyzer, settings: Mapping[str, Any]) -> None:
     values = validate_document(settings, pileup_limits=mca.pileup_limits())
+    _validate_optional_mca(mca, settings)
     optional = _mapping(settings, "optional_parameters")
-    if optional:
-        if set(optional) != {"crrc2_1cdelay_raw"}:
-            raise ValueError("Unknown optional MCA parameter")
-        value = optional["crrc2_1cdelay_raw"]
-        if type(value) is not int or not 0 <= value <= 65535:
-            raise ValueError("CR-RC2 1/C must be an unsigned 16-bit integer")
-        if not mca.filters.crrc2.supports_reciprocal_raw():
-            raise NotImplementedError("This driver does not advertise CR-RC2 1/C")
     mca.configure_parameters(values)
     if optional:
         mca.filters.crrc2.set_reciprocal_raw(optional["crrc2_1cdelay_raw"])
@@ -276,6 +315,18 @@ def _apply_mca(mca: MultiChannelAnalyzer, settings: Mapping[str, Any]) -> None:
     input_filter = _mapping(settings, "input_filter")
     if "dc_blocker_bypass" in input_filter:
         mca.set_dc_blocker_bypass(bool(input_filter["dc_blocker_bypass"]))
+
+
+def _validate_optional_mca(mca: MultiChannelAnalyzer, settings: Mapping[str, Any]) -> None:
+    optional = _mapping(settings, "optional_parameters")
+    if optional:
+        if set(optional) != {"crrc2_1cdelay_raw"}:
+            raise ValueError("Unknown optional MCA parameter")
+        value = optional["crrc2_1cdelay_raw"]
+        if type(value) is not int or not 0 <= value <= 65535:
+            raise ValueError("CR-RC2 1/C must be an unsigned 16-bit integer")
+        if not mca.filters.crrc2.supports_reciprocal_raw():
+            raise NotImplementedError("This driver does not advertise CR-RC2 1/C")
 
 
 def apply_mca_hardware(
@@ -324,10 +375,14 @@ def validate_psu_settings(
                 "TMP117 (cha_temp/chb_temp), which the board does not expose; set the "
                 "compensation mode to 0 in the configuration to load it here."
             )
-    if "hv_voltage" in psu:
-        HV_PARAMETER_SPECS[HVParam.HV_VOLTAGE].validate(
-            float(psu["hv_voltage"]), "hv_voltage",
-        )
+    for key, param in (
+        ("hv_voltage", HVParam.HV_VOLTAGE),
+        ("hv_compens_ct", HVParam.HV_COMPENS_CT),
+        ("hv_compens_tref", HVParam.HV_COMPENS_TREF),
+        ("temp_digital_enable", HVParam.TEMP_DIGITAL_ENABLE),
+    ):
+        if key in psu:
+            HV_PARAMETER_SPECS[param].validate(float(psu[key]), key)
 
 
 def apply_psu_hardware(
@@ -345,21 +400,20 @@ def apply_psu_hardware(
         return
     validate_psu_settings(settings, hv)
     psu = _mapping(settings, "psu")
-    _apply_floats(
-        psu,
-        (
+    changes_output = any(key in psu for key in (
+        "hv_compens_ct", "hv_compens_tref", "hv_compens_mode", "hv_voltage",
+    ))
+    batch = hv.batch_hv_settings() if changes_output and isinstance(hv, HVSupply) else nullcontext()
+    with batch:
+        _apply_floats(psu, (
             ("hv_compens_ct", hv.set_hv_compens_ct),
             ("hv_compens_tref", hv.set_hv_compens_tref),
-        ),
-    )
-    _apply_ints(
-        psu,
-        (
+        ))
+        _apply_ints(psu, (
             ("hv_compens_mode", hv.set_hv_compens_mode),
             ("temp_digital_enable", hv.set_temp_digital_enable),
-        ),
-    )
-    _apply_floats(psu, (("hv_voltage", hv.set_hv_voltage),))
+        ))
+        _apply_floats(psu, (("hv_voltage", hv.set_hv_voltage),))
     if hv.sipm_available():
         _apply_ints(
             psu,
@@ -378,13 +432,13 @@ def apply_psu_hardware(
         )
 
 
-def apply_channel_hardware(
+def prepare_channel_hardware(
     scope: Scope,
     mca: MultiChannelAnalyzer | None,
     hv: HVSupply | None,
     settings: Mapping[str, Any],
-) -> None:
-    """Apply one channel's hardware values; missing keys are ignored."""
+) -> Callable[[], None]:
+    """Validate once per channel and defer writes until every channel is ready."""
     # Reject unidentified MCA semantics before writing any other hardware.
     if mca is not None and isinstance(settings.get("mca"), Mapping):
         parameters = validate_document(
@@ -394,16 +448,59 @@ def apply_channel_hardware(
         if (parameters["psd_zero_crossing_mode"] == 2
                 and 2 not in mca.filters.psd_zc.available_modes()):
             raise ValueError("PSD mode 2 is not advertised by this driver")
+        _validate_optional_mca(mca, _mapping(settings, "mca"))
     if hv is not None:
         validate_psu_settings(settings, hv)
     if "acquisition_profile" in settings:
         profile = settings["acquisition_profile"]
         if not isinstance(profile, dict):
             raise ValueError("Acquisition profile must be a mapping")
-        scope.apply_acquisition_profile(profile)
+        candidate = AcquisitionProfile.from_mapping(profile)
+        available = candidate.dac_output is not None
+    else:
+        available = "dac_value" not in _mapping(settings, "scope") or scope.dac_available()
     scope_settings = _mapping(settings, "scope")
-    if "dac_value" in scope_settings and not scope.dac_available():
+    if "dac_value" in scope_settings and not available:
         raise ValueError("Select verified DAC wiring before applying baseline settings")
+    for key, param, unit in (
+        ("trigger_level", ScopeParam.TRIGGER_LEVEL, 1),
+        ("dac_value", ScopeParam.DAC_VALUE, 1),
+        ("pretrigger_ns", ScopeParam.PRETRIGGER_SAMPLES, SCOPE_ADC_SAMPLE_PERIOD_NS),
+        ("frame_ns", ScopeParam.FRAME_SAMPLES, SCOPE_ADC_SAMPLE_PERIOD_NS),
+        ("frame_gap_ns", ScopeParam.FRAME_PERIOD_CYCLES, SCOPE_DATAPATH_CLOCK_PERIOD_NS),
+    ):
+        if key in scope_settings:
+            value = int(scope_settings[key])
+            if value % unit:
+                raise ValueError(f"{key}: {value} ns is not aligned to the {unit} ns hardware step")
+            PARAMETER_SPECS[param].validate(value // unit, key)
+    if "edge_mode" in scope_settings:
+        mode = TriggerMode(int(scope_settings["edge_mode"]))
+        if isinstance(scope, Scope) and mode not in scope.supported_trigger_modes():
+            raise ValueError("Trigger mode is not supported by this Scope IP")
+    return lambda: _apply_prepared_channel(scope, mca, hv, settings)
+
+
+def apply_channel_hardware(
+    scope: Scope,
+    mca: MultiChannelAnalyzer | None,
+    hv: HVSupply | None,
+    settings: Mapping[str, Any],
+) -> None:
+    """Apply one channel's hardware values; missing keys are ignored."""
+    apply = prepare_channel_hardware(scope, mca, hv, settings)
+    apply()
+
+
+def _apply_prepared_channel(
+    scope: Scope,
+    mca: MultiChannelAnalyzer | None,
+    hv: HVSupply | None,
+    settings: Mapping[str, Any],
+) -> None:
+    if "acquisition_profile" in settings:
+        scope.apply_acquisition_profile(settings["acquisition_profile"])
+    scope_settings = _mapping(settings, "scope")
     _apply_ints(
         scope_settings,
         (

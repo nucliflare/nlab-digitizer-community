@@ -46,7 +46,9 @@ def test_iio_event_bytes_match_zero_crossing_hls_output_layout() -> None:
     raw = bytes.fromhex("82 fd 00 c0 34 12 78 56 08 07 06 05 04 03 02 01")
     events = np.frombuffer(raw, dtype=_LM_EVENT_DTYPE)
 
+    assert _LM_EVENT_DTYPE == _BACKEND_LM_EVENT_DTYPE
     assert _LM_EVENT_DTYPE.itemsize == 16
+    assert _LM_EVENT_DTYPE.fields is not None
     assert {name: field[1] for name, field in _LM_EVENT_DTYPE.fields.items()} == {
         "marker": 0,
         "zc_offset": 1,
@@ -156,21 +158,6 @@ class _FakeCloseErrorBackend(_FakeBackend):
     ) -> int:
         super().close_mca_dma_capture(on_frame)
         raise RuntimeError("synthetic close failure")
-
-
-def test_iio_event_dtype_matches_supplied_hls_output_layout() -> None:
-    assert _LM_EVENT_DTYPE == _BACKEND_LM_EVENT_DTYPE
-    assert _LM_EVENT_DTYPE.itemsize == 16
-    fields = _LM_EVENT_DTYPE.fields
-    assert fields is not None
-    assert {name: info[1] for name, info in fields.items()} == {
-        "marker": 0,
-        "zc_offset": 1,
-        "zc_estimation": 2,
-        "charge_energy": 4,
-        "trapezoid_energy": 6,
-        "timestamp": 8,
-    }
 
 
 def test_mca_dma_client_stream_context_disables_socket_timeout() -> None:
@@ -940,6 +927,40 @@ class _FakeCarryOverBackend(_FakeBackend):
         return len(frames)
 
 
+def test_declared_unsupported_schema_stays_opaque_offline(tmp_path):
+    from nlab.analysis.psd_file import inspect_psd_event_file, iter_psd_event_batches
+    from nlab.utils.root_converter import convert_binary_to_root
+
+    stop = threading.Event()
+    backend = _FakeCarryOverBackend(stop, [], [_session_first_frame(1)])
+    backend.mca_producer_identity = lambda: {
+        "record_schema": "other-layout", "record_schema_source": "test",
+    }
+    src = tmp_path / "unrecognized.bin"
+    IIOMcaDmaStreamer(backend, 0).stream_events(stop, src)
+    for read in (lambda: inspect_psd_event_file(src), lambda: next(iter_psd_event_batches(src)),
+                 lambda: convert_binary_to_root(src, src.with_suffix(".root")),
+                 lambda: convert_listmode(src, src.with_suffix(".h5"))):
+        with pytest.raises(ValueError, match="other-layout"):
+            read()
+    assert src.exists() and not src.with_suffix(".h5").exists()
+
+
+def test_failed_baseline_neither_opens_file_nor_arms(monkeypatch, tmp_path):
+    import nlab.hardware.digitizer.dma as dma
+
+    stop = threading.Event()
+    backend = _FakeCarryOverBackend(stop, [], [])
+    backend.get_mca_dma_deadtime_baseline = Mock(side_effect=OSError("baseline"))
+    backend.start_mca_dma_capture = Mock()
+    writer = Mock()
+    monkeypatch.setattr(dma, "McaCaptureWriter", writer)
+    with pytest.raises(OSError, match="baseline"):
+        IIOMcaDmaStreamer(backend, 0).stream_events(stop, tmp_path / "capture.bin")
+    writer.assert_not_called()
+    backend.start_mca_dma_capture.assert_not_called()
+
+
 def test_frames_before_the_start_record_are_discarded(tmp_path: Path) -> None:
     stop_event = threading.Event()
     stale = [_frame(7), _frame(8)]
@@ -962,6 +983,11 @@ def test_frames_before_the_start_record_are_discarded(tmp_path: Path) -> None:
     assert metadata["stale_frames_discarded"] == 2
     assert metadata["driver_completed_frames"] == 4
     assert metadata["continuity_valid"] is True
+    from nlab.hardware.digitizer.mca_capture import McaDmaOutputMode, McaRunSummary
+
+    summary = McaRunSummary(0, McaDmaOutputMode.BINARY, output, "", "", 1, 2048,
+                            "verified", diagnostics)
+    assert "frame mismatch" not in summary.status_text()
 
 
 @pytest.mark.parametrize("marker", [0x40, 0x80, 0xC0])

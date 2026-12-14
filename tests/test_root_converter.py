@@ -235,6 +235,47 @@ def test_writer_error_removes_partial_export(
     assert not dst.exists()
 
 
+def test_hdf5_export_is_chunked_and_cancellation_removes_temporary_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nlab.utils import dma_converter
+
+    src, dst = tmp_path / "input.bin", tmp_path / "output.h5"
+    _capture(src, _events(2, 3072).tobytes(), version=2)
+    monkeypatch.setattr(dma_converter, "_BATCH_BYTES", 16384)
+    reports = []
+    with pytest.raises(ConversionCancelledError):
+        dma_converter.convert_binary_to_hdf5(
+            src, dst, progress=reports.append, cancelled=lambda: bool(reports),
+        )
+    assert list(tmp_path.iterdir()) == [src]
+    assert 0 < reports[0] < 100
+    assert dma_converter.convert_listmode(src, dst) == 3072
+    with dma_converter.h5py.File(dst) as h5:
+        np.testing.assert_array_equal(h5["events"][:], _events(2, 3072))
+        assert h5.attrs["source_sha256"] == hashlib.sha256(src.read_bytes()).hexdigest()
+
+
+def test_hdf5_dialog_runs_off_the_gui_thread(qtbot, tmp_path, monkeypatch):
+    main = threading.get_ident()
+    seen = []
+    original = root_conversion_dialog.convert_binary_to_hdf5
+
+    def convert(*args, **kwargs):
+        seen.append(threading.get_ident())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(root_conversion_dialog, "convert_binary_to_hdf5", convert)
+    src, dst = tmp_path / "input.bin", tmp_path / "output.h5"
+    _capture(src, _events(1, 2).tobytes())
+    dialog = root_conversion_dialog.BinaryConversionDialog(src, dst, hdf5=True)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.waitUntil(lambda: not dialog._running)
+    assert seen and seen[0] != main
+    assert dialog.error == "" and dialog.conversion_result.count == 2
+
+
 def test_conversion_dialog_completes_real_conversion(qtbot: QtBot, tmp_path: Path) -> None:
     src, dst = tmp_path / "source.bin", tmp_path / "source.root"
     _capture(src, _events(1, 2).tobytes())

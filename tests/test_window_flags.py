@@ -19,7 +19,7 @@ from nlab.views.psd_readback_dialog import PsdReadbackDialog
 from nlab.views.timing_validation_dialog import TimingValidationDialog
 from nlab.views.waveform_analysis_dialog import WaveformAnalysisDialog
 from nlab.views.window_flags import TOOL_WINDOW_FLAGS
-from tests.test_dose_calibration import _mca_snapshot, _McaSource
+from tests._dose_harness import _mca_snapshot, _McaSource
 
 
 def _dose() -> QWidget:

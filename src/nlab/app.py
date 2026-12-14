@@ -348,7 +348,6 @@ class MainAppWindow(QMainWindow):
             else "Connect to a digitizer before using Disconnect Digitizer."
         )
         for action_name in (
-            "actionStartSessionRecording",
             "actionSaveSettings",
             "actionLoadSettings",
             "actionReconnectDevice",
@@ -357,6 +356,10 @@ class MainAppWindow(QMainWindow):
             action = getattr(self.ui, action_name, None)
             if action is not None:
                 action.setEnabled(live and available)
+        # _setup_ui runs before construction of the hardware controller.
+        controller = getattr(self, "_controller", None)
+        recording = getattr(controller, "session_recording", False) is True
+        self.ui.actionStartSessionRecording.setEnabled(live and available and not recording)
         self.ui.actionReconnectDevice.setToolTip(
             "Re-establish the current digitizer connection."
             if live
@@ -857,18 +860,34 @@ class MainAppWindow(QMainWindow):
         self.statusBar().showMessage(f"Recording session to {path}")
 
     def _on_stop_session_recording(self) -> None:
+        if self._closing:
+            return
         try:
-            path = self._controller.stop_session_recording()
+            path = self._controller.stop_session_recording(wait=False)
         except Exception as exc:
             logging.getLogger(__name__).exception("Finalizing session recording failed")
             QMessageBox.critical(self, "Session Recording", str(exc))
         else:
+            if self._controller.session_finalizing:
+                self.ui.actionStartSessionRecording.setEnabled(False)
+                self.ui.actionStopSessionRecording.setEnabled(False)
+                self.statusBar().showMessage("Finalizing session files…")
+
+                # Shutdown or a connection transition can collect the writer
+                # before this timer runs. Never stop a subsequent session.
+                def poll() -> None:
+                    if not self._closing and self._controller.session_finalizing:
+                        self._on_stop_session_recording()
+
+                QTimer.singleShot(100, poll)
+                return
             if path is not None:
                 self.statusBar().showMessage(f"Session finalized: {path}", 10_000)
-        finally:
-            active = self._controller.session_recording
-            self.ui.actionStartSessionRecording.setEnabled(not active)
-            self.ui.actionStopSessionRecording.setEnabled(active)
+        active = self._controller.session_recording
+        available = not self._connection_busy and not self._modbus_refresh_running
+        can_start = not active and not self._offline and available
+        self.ui.actionStartSessionRecording.setEnabled(can_start)
+        self.ui.actionStopSessionRecording.setEnabled(active)
 
     def _on_replay_session(self) -> None:
         folder = str(QSettings().value(_KEY_SESSION_FOLDER, "measurements"))
@@ -949,7 +968,7 @@ class MainAppWindow(QMainWindow):
             self.ui.actionShowSystemLog.setChecked(True)
 
     def _on_convert_to_hdf5(self) -> None:
-        from nlab.utils.dma_converter import convert_listmode, convert_scope, read_file_header
+        from nlab.views.root_conversion_dialog import BinaryConversionDialog
 
         src, _ = QFileDialog.getOpenFileName(
             self,
@@ -969,23 +988,19 @@ class MainAppWindow(QMainWindow):
         if not dst:
             return
 
-        try:
-            with open(src, "rb") as f:
-                header = read_file_header(f)
-
-            if header["frame_samples"] > 0:
-                n = convert_scope(Path(src), Path(dst))
-                QMessageBox.information(
-                    self, "Conversion Complete", f"Converted {n} scope frames to:\n{dst}"
-                )
-            else:
-                n = convert_listmode(Path(src), Path(dst))
-                QMessageBox.information(
-                    self, "Conversion Complete", f"Converted {n} listmode events to:\n{dst}"
-                )
-        except Exception as e:
-            logging.getLogger(__name__).exception("HDF5 conversion failed")
-            QMessageBox.critical(self, "Conversion Failed", str(e))
+        destination = Path(dst)
+        if not destination.suffix:
+            destination = destination.with_suffix(".h5")
+        dialog = BinaryConversionDialog(Path(src), destination, self, hdf5=True)
+        dialog.exec()
+        if dialog.error:
+            QMessageBox.critical(self, "HDF5 Conversion Failed", dialog.error)
+        elif (result := dialog.conversion_result) is not None:
+            QMessageBox.information(
+                self, "Conversion Complete",
+                f"Converted {result.count:,} {result.kind} to:\n{result.destination}",
+            )
+        dialog.deleteLater()
 
     def _on_convert_to_root(self) -> None:
         logging.getLogger(__name__).info("ROOT conversion requested from File menu")
@@ -1362,7 +1377,7 @@ class MainAppWindow(QMainWindow):
         box.setInformativeText(
             f"{detail}\n\n"
             "Polling and acquisition on the lost connection have stopped. Reconnecting "
-            "stops all running measurements and replaces every board connection. You "
+            "stops all running measurements and commands reconnected HV channels OFF. You "
             "can also reconnect later with Connection → Reconnect Device."
         )
         reconnect = box.addButton("Reconnect", QMessageBox.ButtonRole.AcceptRole)
@@ -1377,8 +1392,9 @@ class MainAppWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "Reconnect Device",
-            "This will stop all running measurements and re-establish the "
-            "device connection. Continue?",
+            "This will stop all running measurements and reconnect the devices. "
+            "Each reconnected HV channel will be commanded OFF, even if a later "
+            "channel fails. Continue?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:

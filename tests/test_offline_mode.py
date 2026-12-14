@@ -18,6 +18,7 @@ def test_offline_digitizer_exposes_replay_capabilities_without_transport() -> No
     assert digitizer.capabilities.mca_dma
     assert digitizer.capabilities.ids
     assert digitizer.hv is not None
+    assert digitizer.hv.get_hv_output_enabled() is False
 
     digitizer.scope.set_trigger_level(123)
     digitizer.mca.set_energy_bin(4)

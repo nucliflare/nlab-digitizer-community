@@ -43,6 +43,7 @@ def test_timing_sliders_match_spinbox_ranges_units_and_initial_values(scope, nam
     [
         ("Pretrigger", "set_pretrigger_samples", 409, 408, 204),
         ("Pretrigger", "set_pretrigger_samples", 412, 416, 208),
+        ("Pretrigger", "set_pretrigger_samples", -99, 0, 0),
         ("FrameSamples", "set_frame_samples", 409, 408, 204),
         ("FrameSamples", "set_frame_samples", 99999, 16376, 8188),
         ("FrameGap", "set_frame_period_cycles", 12, 16, 2),

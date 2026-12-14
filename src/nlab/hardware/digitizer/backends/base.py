@@ -561,6 +561,10 @@ class IDSBackend(ABC):
     @abstractmethod
     def get_hv_output_enabled(self) -> bool: ...
 
+    def inhibit_hv_for_reconnect(self) -> None:
+        """Block compensation before a replacement connection commands OFF."""
+        self.set_hv_output_enabled(False)
+
     @abstractmethod
     def get_hv_adc_voltage(self) -> float: ...
 

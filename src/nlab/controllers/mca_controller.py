@@ -2505,7 +2505,9 @@ class MCAController(QWidget):
     @staticmethod
     def _sidecar_suffixes(mode: McaDmaOutputMode) -> tuple[str, ...]:
         """Files written next to a capture; a new capture must not reuse them."""
-        return (".run.json", ".yaml") if mode is McaDmaOutputMode.BINARY else (".run.json",)
+        if mode is McaDmaOutputMode.BINARY:
+            return (".run.json", ".yaml", ".json")
+        return (".run.json",)
 
     @staticmethod
     def _available_filepath(path: Path, *, binary_yaml: bool) -> Path:
@@ -2549,7 +2551,7 @@ class MCAController(QWidget):
             log.info("MCA DMA: user selected filepath: %s", self._dma_filepath)
 
     def _start_with_dma(self) -> None:
-        from nlab.utils.settings_io import configuration_yaml, write_configuration
+        from nlab.utils.settings_io import configuration_yaml
 
         if self._mca_dma is None:
             raise RuntimeError("IIO MCA list-mode DMA is unavailable")
@@ -2557,9 +2559,11 @@ class MCAController(QWidget):
         # consumed or a reader process starts.
         self._mca.validate_configuration()
         mode = self._output_mode()
-        schema_reader = getattr(self._mca_dma, "qualified_record_schema", None)
-        producer_schema = schema_reader() if callable(schema_reader) else None
-        if callable(schema_reader) and not producer_schema:
+        # Snapshot once before arm. Never look up producer attributes per batch.
+        identity = self._mca_dma.transport_identity()
+        selected = identity.get("qualified_record_schema")
+        producer_schema = str(selected) if selected else None
+        if not producer_schema:
             if mode is not McaDmaOutputMode.BINARY or self._psd_capture_enabled:
                 raise RuntimeError(
                     "Unrecognized list-mode producer. Use binary recording with PSD disabled; "
@@ -2619,9 +2623,10 @@ class MCAController(QWidget):
             and self._measurement_configuration is not None
             else {}
         )
-        if configuration:
+        if mode is not McaDmaOutputMode.ONLINE:
             measurement: dict[str, object] = {
                 "kind": "mca_listmode",
+                "producer_identity": identity,
                 "channel": self._channel,
                 "output_mode": mode.value,
                 "started_utc": datetime.now(UTC).isoformat(),
@@ -2640,7 +2645,8 @@ class MCAController(QWidget):
                             mca_settings["dma_enabled"] = True
         embedded_configuration = configuration_yaml(configuration)
         if filepath is not None and mode is McaDmaOutputMode.BINARY:
-            write_configuration(filepath.with_suffix(".yaml"), configuration)
+            with filepath.with_suffix(".yaml").open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(embedded_configuration)
 
         # Pulse-processor fields are immutable while list_buffer_active is
         # set, so apply the duration before the worker's first read creates

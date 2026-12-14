@@ -13,24 +13,24 @@ from typing import Any
 import numpy as np
 
 from nlab.hardware.digitizer.dma import (
-    _EVENT_DTYPE,
-    _LM_EVENT_DTYPE,
     FILE_HEADER_STRUCT,
-    FILE_VERSION,
     IIO_LM_FILE_VERSION,
     IIO_LM_FRAME_BYTES,
     IIO_LM_FRAME_RECORDS,
     IIO_LM_UNQUALIFIED_SCHEMA,
     SCOPE_TIMESTAMP_WORDS,
 )
-from nlab.utils.dma_converter import _read_iio_capture_metadata, read_file_header
+from nlab.hardware.digitizer.mca_capture import zc_timing_units
+from nlab.utils.dma_converter import ConversionCancelledError as ConversionCancelledError
+from nlab.utils.dma_converter import (
+    ndma_layout,
+    read_capture_sidecar,
+    read_file_header,
+    validate_capture_geometry,
+)
 
 _BATCH_BYTES = 4 * 1024 * 1024
 log = logging.getLogger(__name__)
-
-
-class ConversionCancelledError(Exception):
-    """Cooperative cancellation; the incomplete output is removed."""
 
 
 @dataclass(frozen=True)
@@ -87,21 +87,8 @@ def convert_binary_to_root(
             payload_bytes = initial_stat.st_size - FILE_HEADER_STRUCT.size
             scope = header["frame_samples"] > 0
             version = header["version"]
-            if scope:
-                if version != FILE_VERSION:
-                    raise ValueError(f"Unsupported Scope format version: {version}")
-                samples = header["frame_samples"] - SCOPE_TIMESTAMP_WORDS
-                if samples <= 0:
-                    raise ValueError("Scope frame is too short for timestamp and waveform")
-                dtype = np.dtype([("timestamp", "<u8"), ("samples", "<i2", (samples,))])
-                alignment = dtype.itemsize
-            elif version in (FILE_VERSION, IIO_LM_FILE_VERSION):
-                dtype = _EVENT_DTYPE if version == FILE_VERSION else _LM_EVENT_DTYPE
-                alignment = IIO_LM_FRAME_BYTES if version == IIO_LM_FILE_VERSION else dtype.itemsize
-            else:
-                raise ValueError(f"Unsupported MCA list-mode format version: {version}")
-            if payload_bytes % alignment:
-                raise ValueError("Payload is not aligned to complete records / DMA frames")
+            dtype, alignment = ndma_layout(header, payload_bytes)
+            samples = header["frame_samples"] - SCOPE_TIMESTAMP_WORDS
             count = payload_bytes // dtype.itemsize
             names = dtype.names or ()
             fields = dtype.fields
@@ -127,18 +114,11 @@ def convert_binary_to_root(
             metadata["source_sha256"] = source_hash
             capture_metadata = None
             if not scope and version == IIO_LM_FILE_VERSION:
-                capture_metadata = _read_iio_capture_metadata(src, source_hash)
+                capture_metadata = read_capture_sidecar(src)
                 if capture_metadata is not None:
-                    expected = {
-                        "channel_index": header["channel"],
-                        "record_bytes": dtype.itemsize,
-                        "frame_records": IIO_LM_FRAME_RECORDS,
-                        "frame_bytes": IIO_LM_FRAME_BYTES,
-                        "frames": payload_bytes // IIO_LM_FRAME_BYTES,
-                        "records": count,
-                    }
-                    if any(capture_metadata.get(key) != value for key, value in expected.items()):
-                        raise ValueError("Capture metadata does not match the NDMA payload")
+                    if capture_metadata.get("capture_sha256") != source_hash:
+                        raise ValueError("Capture SHA-256 does not match its metadata sidecar")
+                    validate_capture_geometry(capture_metadata, header["channel"], count)
                 metadata["client_record_schema"] = (
                     capture_metadata.get("client_record_schema", IIO_LM_UNQUALIFIED_SCHEMA)
                     if capture_metadata is not None else IIO_LM_UNQUALIFIED_SCHEMA
@@ -158,12 +138,13 @@ def convert_binary_to_root(
                 )
             else:
                 metadata["total_events"] = count
-            schema = {name: str(fields[name][0]) for name in names}
+            schema: dict[str, object] = {name: str(fields[name][0]) for name in names}
             schema["timestamp"] = "uint64, 8 ns ticks"
             if not scope and version == IIO_LM_FILE_VERSION:
                 schema["client_record_schema"] = metadata["client_record_schema"]
-                schema["zc_offset"] = "uint8, 2 ns ADC samples (client profile)"
-                schema["zc_estimation"] = "int16, signed Q2.14 ADC-sample fraction (client profile)"
+                schema["zc_offset"] = "uint8, marker-selected units"
+                schema["zc_estimation"] = "int16, signed Q2.14, marker-selected units"
+                schema["zc_timing_units"] = zc_timing_units(metadata["client_record_schema"])
             config = src.with_suffix(".yaml")
             configuration = (
                 config.read_text(encoding="utf-8") if config.is_file()

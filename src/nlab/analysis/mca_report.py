@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import numpy as np
-from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -42,6 +41,7 @@ from nlab.analysis.peak_fitting import (
     PeakFitSpec,
     peak_energy_columns,
 )
+from nlab.analysis.report_assets import _figure_png, _load_logo
 from nlab.analysis.spectrum import Spectrum
 
 _EWT_URL = "https://ewt.tech"
@@ -1007,32 +1007,6 @@ def _formula_png(formula: str) -> BytesIO:
     axis.axis("off")
     axis.text(0.5, 0.5, f"${formula}$", ha="center", va="center", fontsize=15)
     return _figure_png(figure)
-
-
-def _figure_png(figure: Figure) -> BytesIO:
-    FigureCanvasAgg(figure)
-    output = BytesIO()
-    figure.savefig(output, format="png", dpi=150, facecolor="white")
-    output.seek(0)
-    return output
-
-
-def _load_logo() -> bytes:
-    source_logo = Path(__file__).resolve().parents[3] / "resources" / "ewt.png"
-    if source_logo.is_file():
-        return source_logo.read_bytes()
-    try:
-        from PySide6.QtCore import QFile, QIODevice
-
-        resource = QFile(":/ewt.png")
-        if resource.open(QIODevice.OpenModeFlag.ReadOnly):
-            try:
-                return cast(bytes, resource.readAll().data())
-            finally:
-                resource.close()
-    except ImportError:
-        pass
-    raise OSError("The EWT logo resource is unavailable")
 
 
 def _draw_footer(canvas: Any, document: Any) -> None:

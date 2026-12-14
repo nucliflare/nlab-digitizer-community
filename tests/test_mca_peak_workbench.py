@@ -27,7 +27,7 @@ from nlab.ui.ui_main_window import Ui_MainWindow
 from nlab.views.energy_calibration_dialog import EnergyCalibrationDialog
 from nlab.views.mca_peak_analysis_dialog import McaPeakAnalysisDialog
 from nlab.views.plot_viewbox import ModifierZoomViewBox
-from tests.test_n42 import _DEVIATION, _single_spectrum_document
+from tests._n42_samples import _DEVIATION, _single_spectrum_document
 
 if TYPE_CHECKING:
     from nlab.analysis.compton_edge import ComptonEdgeFitSpec

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import heapq
 import json
 from collections.abc import Iterable, Iterator, Mapping
@@ -24,7 +23,7 @@ from nlab.hardware.digitizer.iio_listmode import (
     TIME_Q_PER_NS,
     VDPP_ZC_CALC_SCHEMA,
 )
-from nlab.session.recorder import SESSION_FORMAT, SESSION_FORMAT_VERSION
+from nlab.session.recorder import SESSION_FORMAT, SESSION_FORMAT_VERSION, SESSION_MEMBERS, _sha256
 from nlab.workers.current_monitor_worker import CurrentSample
 from nlab.workers.mca_worker import MCAReadback
 
@@ -174,14 +173,6 @@ def _optional_text(value: object) -> str | None:
     return None if value is None else str(value)
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 class SessionReplay:
     """Validated, immutable view of a recorded session.
 
@@ -209,6 +200,10 @@ class SessionReplay:
         files = loaded.get("files")
         if not isinstance(files, Mapping):
             raise ValueError("session manifest has no files mapping")
+        if any(files.get(key) != name for key, name in SESSION_MEMBERS.items()):
+            raise ValueError("session file names do not match the format")
+        if files.get("annotations", "annotations.yaml") != "annotations.yaml":
+            raise ValueError("invalid session annotations file name")
         self.streams_path = self.directory / str(files.get("streams", "streams.h5"))
         self.timeline_path = self.directory / str(files.get("timeline", "timeline.jsonl"))
         self.configuration_path = self.directory / str(
@@ -249,7 +244,11 @@ class SessionReplay:
             return
         if not isinstance(hashes, Mapping):
             raise ValueError("session sha256 entry must be a mapping")
+        if self.capture_complete and set(hashes) != set(SESSION_MEMBERS.values()):
+            raise ValueError("session integrity check failed: incomplete member hashes")
         for name, expected in hashes.items():
+            if name not in SESSION_MEMBERS.values():
+                raise ValueError("unexpected session hash member")
             path = self.directory / str(name)
             if not path.is_file() or _sha256(path) != expected:
                 raise ValueError(f"session integrity check failed for {name}")

@@ -372,6 +372,56 @@ def _backend_with_dac(monkeypatch: pytest.MonkeyPatch, raw: int) -> IIOIDSBacken
     return IIOIDSBackend(0, "ip:test")
 
 
+@pytest.mark.parametrize("failure", [None, "zero", "view", "second-channel"])
+def test_reconnect_keeps_off_on_the_surviving_handle(monkeypatch, failure):
+    from unittest.mock import Mock
+
+    from nlab.hardware.digitizer.digitizer import Digitizer
+    from nlab.utils.settings_io import apply_psu_hardware
+    from tests._controller_harness import _bare_controller
+
+    dac = _FailingAttr("2500")
+
+    def context(_uri):
+        ctx = _make_context()
+        ctx.find_device("ad5686r").find_channel("voltage0", True).attrs["raw"] = dac
+        return ctx
+
+    def connect(_host, _port, channel):
+        if channel:
+            raise RuntimeError("replacement unavailable")
+        return Digitizer(Mock(), IIOIDSBackend(0, "ip:test"))
+
+    monkeypatch.setattr(iio, "Context", context)
+    window = _bare_controller()
+    window._offline = False
+    window._devices = [connect(None, None, 0)]
+    if failure == "second-channel":
+        window._devices.append(Mock(hv=None))
+    window._connect_endpoint_channel = connect
+    window._teardown_connection_runtime = Mock()
+    window._rebuild_connection_views = Mock()
+    if failure == "zero":
+        dac._write_error = True
+        with pytest.raises(OSError):
+            window._devices[0].hv.set_hv_output_enabled(False)
+        dac._write_error = False
+    if failure == "view":
+        window._rebuild_connection_views.side_effect = [RuntimeError("view"), None]
+    if failure in ("second-channel", "view"):
+        with pytest.raises(RuntimeError):
+            window.reconnect()
+    else:
+        window.reconnect()
+    hv = window._devices[0].hv
+    assert dac.value == "0" and not hv.get_hv_output_enabled()
+    apply_psu_hardware(hv, {"psu": {"hv_voltage": 100}})
+    hv.get_hv_compens_output()
+    assert set(dac.writes) == {"0"}
+    hv.set_hv_output_enabled(True)
+    assert dac.value == "5000"
+
+
 def test_connecting_preserves_an_off_supply_without_writing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -438,6 +488,20 @@ def test_off_latch_blocks_polls_and_edits_until_explicit_on(backend: IIOIDSBacke
     backend.set_hv_output_enabled(True)
     # 900 V - 0.05 V/C * (31.25 - 25) C = 899.6875 V -> code 44984 (899.68 V).
     assert backend._devices.hv_output.attrs["raw"].value == "44984"
+
+
+@pytest.mark.parametrize("initial", [0, 2500])
+def test_saved_hv_settings_have_no_intermediate_dac_writes(monkeypatch, initial):
+    from nlab.utils.settings_io import apply_psu_hardware
+
+    backend = _backend_with_dac(monkeypatch, initial)
+    dac = _FailingAttr(str(initial))
+    backend._devices.hv_output.attrs["raw"] = dac
+    settings = {"hv_voltage": 700, "hv_compens_ct": 0.05, "hv_compens_tref": 22,
+                "hv_compens_mode": 1, "temp_digital_enable": 0}
+    apply_psu_hardware(HVSupply(backend), {"psu": settings})
+    assert dac.writes == (["35004"] if initial else [])
+    assert backend.get_hv_voltage_setpoint() == 700
 
 
 def test_failed_zero_write_keeps_the_output_latched_off(backend: IIOIDSBackend) -> None:
@@ -608,6 +672,21 @@ def test_factory_opens_dpp_and_ids_backends_concurrently(
     result = digitizer.Digitizer.from_iio(0, "ip:test")
 
     assert result.capabilities.ids
+
+
+@pytest.mark.parametrize("failure", ["hv", "dpp"])
+def test_digitizer_close_attempts_both_transports_on_error(failure):
+    from nlab.hardware.digitizer.digitizer import Digitizer
+
+    backend, ids = Mock(), Mock()
+    device = Digitizer(backend, ids)
+    device.hv = Mock()
+    operation = device.hv.safe_shutdown if failure == "hv" else backend.close
+    operation.side_effect = OSError(failure)
+    with pytest.raises(OSError, match=failure):
+        device.close()
+    backend.close.assert_called_once_with()
+    ids.close.assert_called_once_with()
 
 
 def test_factory_closes_ids_when_dpp_open_fails(monkeypatch: pytest.MonkeyPatch) -> None:

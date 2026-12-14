@@ -11,53 +11,18 @@ from nlab.controllers.current_monitor_controller import CurrentMonitorController
 from nlab.controllers.external_device_controller import ExternalDeviceController
 from nlab.controllers.psu_controller import PSUController
 from nlab.controllers.scope_controller import ScopeController
-from nlab.hardware.digitizer.scope import PARAMETER_SPECS, Scope, ScopeParam, TriggerMode
+from tests._controller_harness import scope_model
 
 
 @pytest.fixture
 def scope_view(qtbot):
-    scope = MagicMock(spec=Scope)
-    scope.specs = PARAMETER_SPECS
-    scope.get_trigger_level.return_value = 0
-    scope.get_dac_value.return_value = 512
-    scope.get_pretrigger_samples.return_value = 32
-    scope.get_frame_samples.return_value = 1024
-    scope.get_frame_period_cycles.return_value = 0
-    scope.get_trigger_mode.return_value = TriggerMode.ANY_BELOW
-    scope.frame_period_cycles_supported.return_value = True
-    scope.dma_active.return_value = False
-    scope.get_enable.return_value = False
+    scope = scope_model()
     scope.get_ip_version.return_value = 122
     scope.get_viewer_frame_samples_limit.return_value = 2328
     view = ScopeController(scope, scope_dma=None, channel=0)
     qtbot.addWidget(view)
     scope.reset_mock()
     return view, scope
-
-
-@pytest.mark.parametrize(
-    "control,method,parameter,requested,displayed,raw",
-    [
-        ("spinPretrigger", "set_pretrigger_samples", ScopeParam.PRETRIGGER_SAMPLES, 409, 408, 204),
-        ("spinPretrigger", "set_pretrigger_samples", ScopeParam.PRETRIGGER_SAMPLES, 412, 416, 208),
-        ("spinPretrigger", "set_pretrigger_samples", ScopeParam.PRETRIGGER_SAMPLES, -99, 0, 0),
-        ("spinFrameSamples", "set_frame_samples", ScopeParam.FRAME_SAMPLES, 409, 408, 204),
-        ("spinFrameSamples", "set_frame_samples", ScopeParam.FRAME_SAMPLES, 99999, 16376, 8188),
-        ("spinFrameGap", "set_frame_period_cycles", ScopeParam.FRAME_PERIOD_CYCLES, 12, 16, 2),
-    ],
-)
-def test_scope_timing_snaps_in_display_units_before_one_hardware_write(
-    scope_view, control, method, parameter, requested, displayed, raw
-):
-    view, scope = scope_view
-    spinbox = getattr(view.ui, control)
-    setter = getattr(scope, method)
-    setter.side_effect = lambda value: PARAMETER_SPECS[parameter].validate(value)
-    spinbox.setValue(requested)
-    setter.assert_not_called()
-    spinbox.editingFinished.emit()
-    assert spinbox.value() == displayed
-    setter.assert_called_once_with(raw)
 
 
 def test_scope_marker_uses_same_halfway_rule_without_writing(scope_view):

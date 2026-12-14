@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import socket
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from functools import partial
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
@@ -24,6 +23,19 @@ from nlab import settings_keys
 from nlab.analysis.energy_calibration import CalibrationPointTransfer
 from nlab.analysis.spectrum import Spectrum
 from nlab.controllers.coincidence_controller import CoincidenceController
+from nlab.controllers.connection_topology import (
+    CoincidenceDigitizerOption as CoincidenceDigitizerOption,
+)
+from nlab.controllers.connection_topology import (
+    DigitizerChannel as DigitizerChannel,
+)
+from nlab.controllers.connection_topology import (
+    DigitizerEndpoint as DigitizerEndpoint,
+)
+from nlab.controllers.connection_topology import (
+    _ConnectionRuntime,
+    _ConnectionTopology,
+)
 from nlab.controllers.current_monitor_controller import CurrentMonitorController
 from nlab.controllers.external_device_controller import ExternalDeviceController
 from nlab.controllers.global_controller import GlobalController
@@ -68,78 +80,6 @@ if TYPE_CHECKING:
     from nlab.app import MainAppWindow
 
 log = logging.getLogger(__name__)
-
-
-
-@dataclass(frozen=True)
-class DigitizerEndpoint:
-    """One physical digitizer and the channels opened from its IIO endpoint."""
-
-    host: str
-    port: int
-    channels: int
-
-
-@dataclass(frozen=True)
-class DigitizerChannel:
-    """Physical address for one entry in the flat controller/device lists."""
-
-    digitizer: int
-    channel: int
-
-
-@dataclass(frozen=True)
-class _ConnectionTopology:
-    """Validated device ownership and addressing for one complete workspace."""
-
-    offline: bool
-    endpoints: tuple[DigitizerEndpoint, ...]
-    devices: tuple[Digitizer, ...]
-    device_channels: tuple[DigitizerChannel, ...]
-    offline_port: int
-
-    def __post_init__(self) -> None:
-        if len(self.devices) != len(self.device_channels):
-            raise ValueError("every digitizer channel requires one physical address")
-        if self.offline:
-            if self.endpoints:
-                raise ValueError("offline topology cannot contain hardware endpoints")
-            return
-        if not self.endpoints:
-            raise ValueError("live topology requires at least one hardware endpoint")
-        expected_channels = tuple(
-            DigitizerChannel(digitizer, channel)
-            for digitizer, endpoint in enumerate(self.endpoints)
-            for channel in range(endpoint.channels)
-        )
-        if self.device_channels != expected_channels:
-            raise ValueError("digitizer devices and endpoint channels are inconsistent")
-
-    @property
-    def host(self) -> str:
-        return "" if self.offline else self.endpoints[0].host
-
-    @property
-    def port(self) -> int:
-        return self.offline_port if self.offline else self.endpoints[0].port
-
-
-@dataclass(frozen=True)
-class _ConnectionRuntime:
-    """Rollback snapshot for a topology and its per-board UI state."""
-
-    topology: _ConnectionTopology
-    coincidence_settings: dict[int, dict[str, object]]
-    selected_coincidence_digitizer: int
-    replay_hardware_interlocked: bool
-
-
-@dataclass(frozen=True)
-class CoincidenceDigitizerOption:
-    """One same-board pair eligible for the coincidence workspace."""
-
-    digitizer: int
-    device_indices: tuple[int, int]
 
 
 class MainWindowController:
@@ -217,6 +157,7 @@ class MainWindowController:
         self._external_devices = ExternalDevices()
         self._thread: QThread | None = None
         self._session_recorder: SessionRecorder | None = None
+        self._finalizing_recorder: SessionRecorder | None = None
         self._session_replayer = SessionReplayCoordinator(self)
         self._replay_hardware_interlocked = False
         self._mca_event_buffers: dict[int, McaEventBuffer] = {}
@@ -1420,7 +1361,11 @@ class MainWindowController:
     @property
     def session_recording(self) -> bool:
         recorder = getattr(self, "_session_recorder", None)
-        return recorder is not None and recorder.is_recording
+        return self.session_finalizing or (recorder is not None and recorder.is_recording)
+
+    @property
+    def session_finalizing(self) -> bool:
+        return getattr(self, "_finalizing_recorder", None) is not None
 
     def start_session_recording(self, path: Path) -> Path:
         """Passively record all data already observed by this application."""
@@ -1428,11 +1373,16 @@ class MainWindowController:
             raise RuntimeError("session recording requires a live hardware connection")
         if self.session_replay is not None:
             raise RuntimeError("exit session replay before starting a recording")
-        if getattr(self, "_session_recorder", None) is not None:
+        if self.session_finalizing or getattr(self, "_session_recorder", None) is not None:
             raise RuntimeError("a session recording is already active")
+        configuration = self.configuration_document()
+        configuration["mca_producers"] = {
+            str(self._display_channel(idx)): device.mca_dma.transport_identity()
+            for idx, device in enumerate(self._devices) if device.mca_dma is not None
+        }
         recorder = SessionRecorder(
             path,
-            self.configuration_document(),
+            configuration,
             mca_event_buffers=self._mca_event_buffers,
             scope_frame_buffers=self._scope_frame_buffers,
         )
@@ -1458,7 +1408,16 @@ class MainWindowController:
         log.info("Session recording started: %s", path)
         return path
 
-    def stop_session_recording(self) -> Path | None:
+    def stop_session_recording(self, *, wait: bool = True) -> Path | None:
+        """Detach GUI producers once. Interactive callers poll the writer without joining."""
+        pending: SessionRecorder | None = getattr(self, "_finalizing_recorder", None)
+        if pending is not None:
+            if not wait and not pending.finished:
+                return None
+            try:
+                return pending.wait_stopped()
+            finally:
+                self._finalizing_recorder = None
         recorder = self._session_recorder
         if recorder is None:
             return None
@@ -1470,6 +1429,10 @@ class MainWindowController:
                 recorder.mark_integrity_issue("final_configuration_snapshot_failed")
                 final_configuration = None
             recorder.record_command("application", "stop_session_recording")
+            if not wait:
+                recorder.request_stop(final_configuration=final_configuration)
+                self._finalizing_recorder = recorder
+                return None
             path = recorder.stop(final_configuration=final_configuration)
         finally:
             for controller in self._mca_controllers:
@@ -1847,7 +1810,7 @@ class MainWindowController:
 
         # Producers are now quiet, so session subscribers can drain their
         # final complete DMA records before the manifest is finalized.
-        if getattr(self, "_session_recorder", None) is not None:
+        if self.session_finalizing or getattr(self, "_session_recorder", None) is not None:
             try:
                 self.stop_session_recording()
             except Exception:
@@ -1887,8 +1850,7 @@ class MainWindowController:
         self._stop_all_workers()
 
         log.info("Shutdown: closing hardware connections")
-        for device in self._devices:
-            device.close()
+        self._close_connection_devices(self._devices, context="Shutdown")
         self._devices.clear()
         self._external_devices.close()
         log.info("Shutdown complete")
@@ -1992,6 +1954,7 @@ class MainWindowController:
         *,
         board_label: str | None,
         on_progress: Callable[[str], None] | None,
+        replacing_from: int | None = None,
     ) -> tuple[list[Digitizer], list[DigitizerChannel]]:
         devices: list[Digitizer] = []
         try:
@@ -2007,6 +1970,19 @@ class MainWindowController:
                 devices.append(
                     self._connect_endpoint_channel(endpoint.host, endpoint.port, channel)
                 )
+                if replacing_from is not None:
+                    replacement = getattr(devices[-1], "hv", None)
+                    if replacement is not None:
+                        # Reconnect iterates the unchanged endpoint/channel order.
+                        # Inhibit both handles before either can be closed on rollback.
+                        index = replacing_from + channel
+                        previous = self._devices[index].hv
+                        try:
+                            replacement.reconnect_off(previous)
+                        finally:
+                            panel = getattr(self, "_psu_controller_by_device", {}).get(index)
+                            if panel is not None:
+                                panel.refresh_output_state()
         except Exception:
             self._close_connection_devices(
                 devices,
@@ -2033,6 +2009,7 @@ class MainWindowController:
                     digitizer,
                     board_label=f"D{digitizer + 1}",
                     on_progress=on_progress,
+                    replacing_from=len(devices),
                 )
                 devices.extend(opened)
                 addresses.extend(opened_addresses)
@@ -2726,7 +2703,9 @@ class MainWindowController:
             apply_channel_hardware,
             channel_application_entry,
             channel_entry,
+            prepare_channel_hardware,
             read_configuration,
+            validate_channel_topology,
             validate_configuration_version,
         )
 
@@ -2742,18 +2721,27 @@ class MainWindowController:
             )
             log.warning("Loaded legacy settings into the first connected channel")
         else:
+            validate_channel_topology(document, [
+                (endpoint.host, endpoint.port, endpoint.channels) for endpoint in self._endpoints
+            ])
+            pending = []
             for idx, device in enumerate(self._devices):
                 channel = self._display_channel(idx)
                 hardware = channel_entry(document, channel)
                 if hardware is None:
                     log.warning("No settings found for channel %s", channel)
                     continue
-                apply_channel_hardware(
-                    device.scope,
-                    device.mca if device.mca_available() else None,
-                    device.hv,
-                    hardware,
-                )
+                mca = device.mca if device.mca_available() else None
+                apply = prepare_channel_hardware(device.scope, mca, device.hv, hardware)
+                pending.append((idx, apply))
+            for idx, apply in pending:
+                try:
+                    apply()
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Hardware update stopped at {self._channel_label(idx)}. "
+                        f"Earlier channels may already have changed. {exc}"
+                    ) from exc
 
         for idx, device in enumerate(self._devices):
             self._scope_controllers[idx].reload_hardware_state()

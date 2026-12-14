@@ -21,8 +21,9 @@ from nlab.controllers.main_window_controller import MainWindowController
 from nlab.controllers.scope_controller import DisplayMode, ScopeController
 from nlab.hardware.digitizer.current_monitor import ScopeCurrentPreview
 from nlab.hardware.digitizer.dma import ScopeDmaGeometry
-from nlab.hardware.digitizer.scope import PARAMETER_SPECS, Scope, TriggerMode
+from nlab.hardware.digitizer.scope import TriggerMode
 from nlab.ui.ui_main_window import Ui_MainWindow
+from tests._controller_harness import scope_model
 
 
 def test_histogram_accumulates_frames_at_adc_resolution_and_stays_bounded() -> None:
@@ -92,18 +93,8 @@ def test_counter_does_not_silently_overflow() -> None:
 
 
 def _controller(qtbot: QtBot) -> tuple[ScopeController, MagicMock]:
-    scope = MagicMock(spec=Scope)
-    scope.specs = PARAMETER_SPECS
-    scope.get_trigger_level.return_value = 0
-    scope.get_dac_value.return_value = 512
-    scope.get_pretrigger_samples.return_value = 32
-    scope.get_frame_samples.return_value = 1024
-    scope.get_frame_period_cycles.return_value = 0
-    scope.get_trigger_mode.return_value = TriggerMode.ANY_BELOW
+    scope = scope_model()
     scope.supported_trigger_modes.return_value = tuple(TriggerMode)
-    scope.frame_period_cycles_supported.return_value = True
-    scope.dma_active.return_value = False
-    scope.get_enable.return_value = False
     scope.get_viewer_frame_samples_limit.return_value = None
     controller = ScopeController(scope, scope_dma=None, channel=0)
     qtbot.addWidget(controller)

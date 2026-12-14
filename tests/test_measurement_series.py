@@ -32,16 +32,14 @@ from nlab.hardware.digitizer.mca import MultiChannelAnalyzer
 from nlab.hardware.digitizer.mca_capture import McaDmaOutputMode
 from nlab.hardware.digitizer.offline import create_offline_digitizer
 from nlab.utils import recording_paths
+from tests._sum_harness import _FakeSumScope
 
 
 @pytest.fixture(autouse=True)
-def measurement_folder(tmp_path: Path) -> Iterator[Path]:
-    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
-    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "ini"))
+def measurement_folder(tmp_path: Path, isolated_qsettings: None) -> Path:
     folder = tmp_path / "runs"
     QSettings().setValue(settings_keys.DMA_SAVE_FOLDER, str(folder))
-    yield folder
-    QSettings.setDefaultFormat(QSettings.Format.NativeFormat)
+    return folder
 
 
 @pytest.fixture
@@ -432,7 +430,9 @@ def test_mca_list_mode_series_pairs_the_spectrum_with_the_recording(
         _event_buffer=Mock(),
         _channel=0,
         _mca=Mock(),
-        _mca_dma=Mock(qualified_record_schema=lambda: "vdpp-zc-calc-q2.14-v1"),
+        _mca_dma=Mock(transport_identity=lambda: {
+            "qualified_record_schema": "vdpp-zc-calc-q2.14-v1",
+        }),
         _measurement_configuration=None,
         _output_mode=lambda: McaDmaOutputMode.BINARY,
         _prepare_psd_capture=lambda: None,
@@ -498,7 +498,9 @@ def test_mca_list_mode_series_writes_a_numbered_capture_every_run(
         "nlab.controllers.mca_controller.IIOMcaDmaWorker", _FakeListModeWorker
     )
     device = create_offline_digitizer(0)
-    streamer = SimpleNamespace(qualified_record_schema=lambda: "vdpp-zc-calc-q2.14-v1")
+    streamer = SimpleNamespace(
+        transport_identity=lambda: {"qualified_record_schema": "vdpp-zc-calc-q2.14-v1"},
+    )
     controller = MCAController(device.mca, mca_dma=cast(Any, streamer), channel=0)
     qtbot.addWidget(controller)
     try:
@@ -576,48 +578,6 @@ def test_current_series_repeats_timed_iir_runs(qtbot: QtBot) -> None:
         assert controller.ui.spinTime.isEnabled()
     finally:
         controller.stop_monitor_sync()
-
-
-class _FakeSumWorker:
-    def __init__(self) -> None:
-        self.done = False
-        self.error = ""
-        self.message = "Stopped."
-        self.capture = object()
-        self.analysis = SimpleNamespace(
-            snapshot=lambda: {"packets": 0, "points": np.empty((0, 2)), "mean": None}
-        )
-
-    def request_stop(self) -> None:
-        self.done = True
-
-    def join(self) -> None:
-        pass
-
-
-class _FakeSumScope(QObject):
-    current_dma_state_changed = Signal(bool, str)
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.outputs: list[tuple[Path | None, bool]] = []
-        self.last_dma_error: str | None = None
-
-    def current_sum_supported(self) -> bool:
-        return True
-
-    def current_dma_supported(self) -> bool:
-        return False
-
-    def start_current_sum_monitor(
-        self, *, gap_cycles: int, frame_samples: int | None = None,
-        output: Path | None = None, overwrite: bool = False,
-    ) -> _FakeSumWorker:
-        self.outputs.append((output, overwrite))
-        return _FakeSumWorker()
-
-    def finish_current_sum_monitor(self) -> None:
-        pass
 
 
 def test_current_series_numbers_sum_recordings(

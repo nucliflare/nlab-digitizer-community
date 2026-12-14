@@ -74,11 +74,15 @@ class Digitizer:
         )
 
     def close(self) -> None:
-        if self.hv is not None:
-            self.hv.safe_shutdown()
-        self._backend.close()
-        if self._ids_backend is not None:
-            self._ids_backend.close()
+        try:
+            if self.hv is not None:
+                self.hv.safe_shutdown()
+        finally:
+            try:
+                self._backend.close()
+            finally:
+                if self._ids_backend is not None:
+                    self._ids_backend.close()
 
     def mca_available(self) -> bool:
         """Whether d.mca's methods are expected to work on this channel.

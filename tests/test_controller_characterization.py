@@ -9,11 +9,8 @@ unchanged through extractions and renames of private members.
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QWidget
 from pytestqt.qtbot import QtBot
 
@@ -25,13 +22,7 @@ from nlab.ui.ui_scope_view import Ui_ScopeView
 from nlab.views.general_settings_dialog import GeneralSettingsDialog
 from tests._controller_harness import recording_digitizer, signal_log
 
-
-@pytest.fixture(autouse=True)
-def isolated_qsettings(tmp_path: Path) -> Iterator[None]:
-    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
-    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path))
-    yield
-    QSettings.setDefaultFormat(QSettings.Format.NativeFormat)
+pytestmark = pytest.mark.usefixtures("isolated_qsettings")
 
 
 def _scope(qtbot: QtBot, **backend_values: object) -> tuple[ScopeController, object]:

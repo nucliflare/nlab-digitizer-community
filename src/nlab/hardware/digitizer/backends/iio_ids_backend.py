@@ -35,6 +35,8 @@ from __future__ import annotations
 import errno
 import logging
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import iio
@@ -357,6 +359,7 @@ class IIOIDSBackend(IDSBackend):
         self._temperature_correction_ads: iio.Channel | None = None
 
         self._state_lock = threading.RLock()
+        self._batch_hv_settings = False
         self._monitor_lock = threading.RLock()
         self._hv_compens_ct = 0.0
         self._hv_compens_tref = 20.0
@@ -494,11 +497,32 @@ class IIOIDSBackend(IDSBackend):
         self._compensated_hv_voltage = self._write_dac_voltage(devices, target, force=force)
         return self._compensated_hv_voltage
 
+    @contextmanager
+    def batch_hv_settings(self) -> Iterator[None]:
+        """Publish a complete saved configuration in a single DAC update."""
+        with self._state_lock:
+            if self._batch_hv_settings:
+                raise RuntimeError("nested HV configuration")
+            previous = (self._nominal_hv_voltage, self._hv_compens_ct, self._hv_compens_tref,
+                        self._hv_compens_mode, self._temp_digital_mode)
+            self._batch_hv_settings = True
+            try:
+                yield
+                self._apply_compensation(self._devices)
+            except BaseException:
+                (self._nominal_hv_voltage, self._hv_compens_ct, self._hv_compens_tref,
+                 self._hv_compens_mode, self._temp_digital_mode) = previous
+                raise
+            finally:
+                self._batch_hv_settings = False
+
     def _set_and_apply(self, name: str, value: float) -> None:
         """Store one control value; restore it when it cannot be applied."""
         with self._state_lock:
             previous = getattr(self, name)
             setattr(self, name, value)
+            if self._batch_hv_settings:
+                return
             try:
                 self._apply_compensation(self._devices)
             except Exception:
@@ -641,6 +665,14 @@ class IIOIDSBackend(IDSBackend):
     def get_hv_voltage_setpoint(self) -> float:
         with self._state_lock:
             return self._nominal_hv_voltage
+
+    def inhibit_hv_for_reconnect(self) -> None:
+        # The old transport may be dead. Serialize with its last monitor
+        # refresh, then let the replacement issue the actual zero command.
+        with self._state_lock:
+            self._hv_output_enabled = False
+            self._last_dac_raw = None
+            self._compensated_hv_voltage = 0.0
 
     def set_hv_output_enabled(self, enabled: bool) -> None:
         with self._state_lock:

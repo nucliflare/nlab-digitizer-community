@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from contextlib import closing
 from pathlib import Path
 
 from nlab.hardware.digitizer.backends.iio_backend import IIODigitizerBackend
@@ -28,7 +29,13 @@ from nlab.hardware.digitizer.scope_sums import ScopeSumCapture, read_sum_capture
 
 def verify_channel(uri: str, channel: int, output: Path, exercise: bool) -> dict:
     backend = IIODigitizerBackend(channel, uri)
-    device = Digitizer(backend)
+    with closing(Digitizer(backend)) as device:
+        return _verify_device(backend, device, channel, output, exercise)
+
+
+def _verify_device(
+    backend: IIODigitizerBackend, device: Digitizer, channel: int, output: Path, exercise: bool,
+) -> dict:
     scope, mca = device.scope, device.mca
     report: dict = {
         "channel": channel,
@@ -164,7 +171,6 @@ def verify_channel(uri: str, channel: int, output: Path, exercise: bool) -> dict
             report["final_scope_enable"] = scope.get_enable()
             report["final_lm_active"] = mca.dma_active()
             report["final_scope_dma_active"] = backend.scope_dma_active()
-        device.close()
     return report
 
 

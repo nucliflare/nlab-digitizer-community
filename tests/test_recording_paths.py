@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -12,13 +11,7 @@ from nlab import settings_keys
 from nlab.utils import recording_paths
 from nlab.utils.recording_paths import available_path, measurement_folder, unique_recording_path
 
-
-@pytest.fixture(autouse=True)
-def isolated_qsettings(tmp_path: Path) -> Iterator[None]:
-    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
-    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "ini"))
-    yield
-    QSettings.setDefaultFormat(QSettings.Format.NativeFormat)
+pytestmark = pytest.mark.usefixtures("isolated_qsettings")
 
 
 @pytest.fixture
@@ -48,6 +41,14 @@ def test_existing_recordings_are_never_reused(tmp_path: Path, frozen_clock: None
         "scope_ch0_20261114_120000_002.bin",
     ]
     assert first.read_bytes() == b"earlier capture"
+
+
+def test_binary_mca_reserves_capture_metadata_name(tmp_path):
+    from nlab.controllers.mca_controller import MCAController
+
+    (tmp_path / "ch0.json").write_text("{}")
+    path = MCAController._available_filepath(tmp_path / "ch0.bin", binary_yaml=True)
+    assert path.name == "ch0_001.bin"
 
 
 def test_a_leftover_sidecar_also_blocks_a_name(tmp_path: Path) -> None:

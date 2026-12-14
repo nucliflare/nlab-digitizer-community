@@ -1,4 +1,4 @@
-"""Responsive progress and cooperative cancellation for offline ROOT export."""
+"""Responsive progress and cooperative cancellation for offline NDMA export."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nlab.utils.dma_converter import convert_binary_to_hdf5
 from nlab.utils.root_converter import (
     ConversionCancelledError,
     RootConversionResult,
@@ -30,38 +31,49 @@ log = logging.getLogger(__name__)
 class _ConversionThread(QThread):
     progress = Signal(int)
 
-    def __init__(self, src: Path, dst: Path, parent: QWidget) -> None:
+    def __init__(self, src: Path, dst: Path, parent: QWidget, *, hdf5: bool) -> None:
         super().__init__(parent)
         self.src, self.dst = src, dst
+        self.hdf5 = hdf5
         self.stop = threading.Event()
         self.result: RootConversionResult | None = None
         self.error = ""
 
     def run(self) -> None:
-        log.info("ROOT conversion started: %s -> %s", self.src, self.dst)
+        target = "HDF5" if self.hdf5 else "ROOT"
+        log.info("%s conversion started: %s -> %s", target, self.src, self.dst)
         try:
-            self.result = convert_binary_to_root(
-                self.src, self.dst, progress=self.progress.emit, cancelled=self.stop.is_set,
-            )
+            if self.hdf5:
+                kind, count = convert_binary_to_hdf5(
+                    self.src, self.dst, progress=self.progress.emit, cancelled=self.stop.is_set,
+                )
+                label = "scope frames" if kind == "scope" else "list-mode events"
+                self.result = RootConversionResult(label, count, self.dst)
+            else:
+                self.result = convert_binary_to_root(
+                    self.src, self.dst, progress=self.progress.emit, cancelled=self.stop.is_set,
+                )
         except ConversionCancelledError:
-            log.info("ROOT conversion cancelled: %s -> %s", self.src, self.dst)
+            log.info("%s conversion cancelled: %s -> %s", target, self.src, self.dst)
         except Exception as exc:
             self.error = f"{type(exc).__name__}: {exc}"
             # Format the traceback here. Log handlers (including queued GUI and
             # session handlers) must not retain exception objects/file handles.
             detail = traceback.format_exc()
-            log.error("ROOT conversion failed: %s -> %s\n%s", self.src, self.dst, detail)
+            log.error("%s conversion failed: %s -> %s\n%s", target, self.src, self.dst, detail)
         else:
             log.info(
-                "ROOT conversion completed: %s -> %s (%s %s)",
+                "%s conversion completed: %s -> %s (%s %s)", target,
                 self.src, self.dst, self.result.count, self.result.kind,
             )
 
 
-class RootConversionDialog(QDialog):
-    def __init__(self, src: Path, dst: Path, parent: QWidget | None = None) -> None:
+class BinaryConversionDialog(QDialog):
+    def __init__(
+        self, src: Path, dst: Path, parent: QWidget | None = None, *, hdf5: bool = False,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Convert Binary to ROOT")
+        self.setWindowTitle("Convert Binary to HDF5" if hdf5 else "Convert Binary to ROOT")
         self.setMinimumWidth(420)
         self.status = QLabel("Validating and converting the NDMA capture…", self)
         self.status.setWordWrap(True)
@@ -72,7 +84,7 @@ class RootConversionDialog(QDialog):
         layout.addWidget(self.progress)
         layout.addWidget(self.buttons)
         self.buttons.rejected.connect(self.reject)
-        self._thread = _ConversionThread(src, dst, self)
+        self._thread = _ConversionThread(src, dst, self, hdf5=hdf5)
         self._thread.progress.connect(self.progress.setValue)
         self._thread.finished.connect(self._finished, Qt.ConnectionType.QueuedConnection)
         self._running = True
@@ -107,3 +119,6 @@ class RootConversionDialog(QDialog):
             event.ignore()
         else:
             super().closeEvent(event)
+
+
+RootConversionDialog = BinaryConversionDialog

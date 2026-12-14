@@ -183,6 +183,7 @@ def spectra_compatible(left: Spectrum, right: Spectrum) -> bool:
     """
     return bool(
         left.axis_unit == right.axis_unit
+        and left.counts_unit == right.counts_unit
         and not _calibrated_axis_units_differ(left, right)
         and left.x.shape == right.x.shape
         and np.allclose(left.x, right.x, rtol=1e-10, atol=1e-12)
@@ -213,6 +214,8 @@ def normalize_spectrum(
     elif mode == "maximum":
         denominator = float(np.max(spectrum.counts))
     elif mode == "elapsed":
+        if spectrum.counts_unit != "counts":
+            raise ValueError("acquisition-time normalization requires raw counts")
         elapsed = spectrum.normalization_time_s
         if elapsed is None:
             raise ValueError(
@@ -289,7 +292,11 @@ def subtract_background(
     scale: float | None = None,
     label: str | None = None,
 ) -> Spectrum:
+    if scale is None and sample.counts_unit == "counts/s":
+        scale = 1.0
     if scale is None:
+        if sample.counts_unit != "counts":
+            raise ValueError("automatic background scaling requires counts or counts/s")
         sample_elapsed = sample.normalization_time_s
         background_elapsed = background.normalization_time_s
         if sample_elapsed is None or background_elapsed is None:
