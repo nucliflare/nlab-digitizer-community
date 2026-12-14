@@ -1184,39 +1184,32 @@ class CurrentMonitorController(QWidget):
 
         samples_per_frame = geometry.waveform_samples
         sample_points = len(records) * samples_per_frame
-        array_points = sample_points + len(records) - 1
-        x_values = np.empty(array_points, dtype=np.float64)
-        y_values = np.empty(array_points, dtype=np.float64)
-        sample_offsets_ns = (
-            np.arange(samples_per_frame, dtype=np.int64) * geometry.sample_period_ns
+        # Subtract ticks as Python integers before scaling. An absolute uint64
+        # timestamp in ns can overflow int64 or lose individual sample offsets.
+        newest = int.from_bytes(records[-1][:8], "little")
+        relative_ns = np.fromiter(
+            (int.from_bytes(record[:8], "little") - newest for record in records),
+            dtype=np.float64, count=len(records),
         )
-        newest_timestamp = int.from_bytes(records[-1][:8], "little")
-        newest_sample_ns = (
-            newest_timestamp * SCOPE_DATAPATH_CLOCK_PERIOD_NS
-            + sample_offsets_ns[-1]
+        relative_ns *= SCOPE_DATAPATH_CLOCK_PERIOD_NS
+        offsets = np.arange(1 - samples_per_frame, 1, dtype=np.float64)
+        offsets *= geometry.sample_period_ns
+
+        # Build the whole display in two arrays. A repeated X and a NaN Y
+        # separate fragments. Keep all raw points, including the last sample.
+        x = np.empty((len(records), samples_per_frame + 1), dtype=np.float64)
+        np.add(relative_ns[:, None], offsets, out=x[:, :-1])
+        x[:, -1] = x[:, -2]
+        x /= 1_000_000_000
+        samples = np.ndarray(
+            (len(records), samples_per_frame), dtype="<i2", buffer=b"".join(records),
+            offset=8, strides=(geometry.frame_bytes, 2),
         )
-        cursor = 0
-        for index, record in enumerate(records):
-            timestamp = int.from_bytes(record[:8], "little")
-            stop = cursor + samples_per_frame
-            x_values[cursor:stop] = (
-                timestamp * SCOPE_DATAPATH_CLOCK_PERIOD_NS
-                + sample_offsets_ns
-                - newest_sample_ns
-            )
-            values = np.frombuffer(
-                record,
-                dtype="<i2",
-                count=samples_per_frame,
-                offset=8,
-            )
-            y_values[cursor:stop] = (values - zero) * scale
-            cursor = stop
-            if index + 1 < len(records):
-                x_values[cursor] = x_values[cursor - 1]
-                y_values[cursor] = np.nan
-                cursor += 1
-        x_values /= 1_000_000_000
+        y = np.empty_like(x)
+        np.subtract(samples, zero, out=y[:, :-1], dtype=np.float64)
+        y[:, -1] = np.nan
+        y *= scale
+        x_values, y_values = x.ravel()[:-1], y.ravel()[:-1]
         self._last_dma_plot_points = sample_points
         self._curve.setData(x_values, y_values, stepMode=waveform_step_mode(), connect="finite")
 

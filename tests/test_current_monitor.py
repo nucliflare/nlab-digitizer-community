@@ -446,6 +446,24 @@ def test_controller_scope_dma_mode_renders_accumulated_summaries(qtbot: QtBot) -
     assert controller.status.toolTip() == "Current DMA optimization is inactive."
 
 
+def test_current_plot_preserves_raw_samples_and_gaps_at_large_tick_values():
+    geometry = ScopeDmaGeometry.legacy(8)
+    base = 2**63 + 13
+    records = tuple(
+        _scope_record(base + step, np.arange(start, start + 4, dtype="<i2"), geometry)
+        for step, start in [(0, -2), (10, 4)]
+    )
+    curve = SimpleNamespace(setData=lambda x, y, **kw: plotted.append((x, y)))
+    plotted = []
+    view = SimpleNamespace(_curve=curve)
+    snapshot = SimpleNamespace(geometry=geometry, waveform_records=records)
+    CurrentMonitorController._render_dma_plot(view, snapshot, 1.0, 0.5)
+    x, y = plotted[0]
+    np.testing.assert_allclose(x * 1e9, [-86, -84, -82, -80, -80, -6, -4, -2, 0])
+    np.testing.assert_equal(y, [-1.5, -1.0, -0.5, 0, np.nan, 1.5, 2, 2.5, 3])
+    assert view._last_dma_plot_points == 8
+
+
 def test_controller_throttles_bounded_raw_waveform_plot(
     qtbot: QtBot,
 ) -> None:
