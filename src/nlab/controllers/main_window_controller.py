@@ -1430,9 +1430,14 @@ class MainWindowController:
             raise RuntimeError("exit session replay before starting a recording")
         if getattr(self, "_session_recorder", None) is not None:
             raise RuntimeError("a session recording is already active")
+        configuration = self.configuration_document()
+        configuration["mca_producers"] = {
+            str(self._display_channel(idx)): device.mca_dma.transport_identity()
+            for idx, device in enumerate(self._devices) if device.mca_dma is not None
+        }
         recorder = SessionRecorder(
             path,
-            self.configuration_document(),
+            configuration,
             mca_event_buffers=self._mca_event_buffers,
             scope_frame_buffers=self._scope_frame_buffers,
         )

@@ -886,6 +886,9 @@ def test_session_recording_attaches_buffers_and_enables_mca_publication(
     controller = _bare_controller()
     controller._session_recorder = None
     controller._mca_event_buffers = {0: object()}  # type: ignore[dict-item]
+    identity = {"record_schema": "unknown", "record_schema_source": "unknown"}
+    reader = Mock(return_value=identity)
+    controller._devices = [SimpleNamespace(mca_dma=SimpleNamespace(transport_identity=reader))]
     controller._scope_frame_buffers = {0: object()}  # type: ignore[dict-item]
     mca = SimpleNamespace(channel=0, set_session_capture_enabled=Mock(return_value=True))
     controller._mca_controllers = [mca]
@@ -901,6 +904,8 @@ def test_session_recording_attaches_buffers_and_enables_mca_publication(
     path = Path("measurement.nlab-session")
 
     assert controller.start_session_recording(path) == path
+    reader.assert_called_once_with()
+    assert factory.call_args.args[1]["mca_producers"] == {"0": identity}
 
     factory.assert_called_once_with(
         path,

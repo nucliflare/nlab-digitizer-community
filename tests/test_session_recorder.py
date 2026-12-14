@@ -281,6 +281,30 @@ def test_session_records_streams_and_replays_mca_deterministically(tmp_path: Pat
     assert coincidence_intervals[0][1] is not None
 
 
+def test_session_keeps_each_producer_declaration_separate_from_decoder(tmp_path):
+    publishers = {0: McaEventBuffer(), 2: McaEventBuffer()}
+    schema = "vdpp-zc-calc-q2.14-v1"
+    identities = {
+        "0": {"record_schema": "unknown", "record_schema_source": "unknown",
+              "qualified_record_schema": schema, "decoder_selection": "unverified"},
+        "2": {"record_schema": schema, "record_schema_source": "deployment",
+              "qualified_record_schema": schema},
+    }
+    path = tmp_path / "session"
+    recorder = SessionRecorder(path, {"mca_producers": identities}, mca_event_buffers=publishers)
+    for publisher in publishers.values():
+        publisher.append(_events())
+    recorder.stop()
+    manifest = json.loads((path / "manifest.json").read_text())
+    assert manifest["replay"]["mca_producers"] == identities
+    with h5py.File(path / "streams.h5") as h5:
+        for ch, expected in identities.items():
+            attrs = h5[f"mca/ch{ch}/list_mode"].attrs
+            assert attrs["record_schema"] == expected["record_schema"]
+            assert attrs["record_schema_source"] == expected["record_schema_source"]
+            assert attrs["client_record_schema"] == schema
+
+
 def test_existing_session_directory_is_never_overwritten(tmp_path: Path) -> None:
     path = tmp_path / "existing.nlab-session"
     path.mkdir()

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, Mock, call
 import numpy as np
 import pyqtgraph as pg
 import pytest
+import yaml
 from PySide6.QtWidgets import QWidget
 from pytestqt.qtbot import QtBot
 
@@ -535,6 +536,7 @@ def test_dma_output_and_psd_interception_are_independent(
         _channel=0,
         _mca=Mock(),
         _mca_dma=IIOMcaDmaStreamer(backend=Mock(mca_producer_identity=lambda: {
+            "record_schema": "unknown", "record_schema_source": "unknown",
             "qualified_record_schema": "vdpp-zc-calc-q2.14-v1"}), channel=0),
         _measurement_configuration=lambda: {},
         _generate_filepath=Mock(return_value=destination),
@@ -573,6 +575,10 @@ def test_dma_output_and_psd_interception_are_independent(
         assert "no file" in label.setText.call_args.args[0]
     else:
         assert "file" in label.setText.call_args.args[0]
+        measurement = yaml.safe_load(worker_kwargs["configuration_yaml"])["measurement"]
+        identity = measurement["producer_identity"]
+        assert identity["record_schema"] == identity["record_schema_source"] == "unknown"
+        assert identity["qualified_record_schema"] == worker_kwargs["client_record_schema"]
 
 
 def test_rejected_configuration_stops_list_mode_start_before_file_or_worker(

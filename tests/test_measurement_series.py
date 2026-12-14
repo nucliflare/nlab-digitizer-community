@@ -432,7 +432,9 @@ def test_mca_list_mode_series_pairs_the_spectrum_with_the_recording(
         _event_buffer=Mock(),
         _channel=0,
         _mca=Mock(),
-        _mca_dma=Mock(qualified_record_schema=lambda: "vdpp-zc-calc-q2.14-v1"),
+        _mca_dma=Mock(transport_identity=lambda: {
+            "qualified_record_schema": "vdpp-zc-calc-q2.14-v1",
+        }),
         _measurement_configuration=None,
         _output_mode=lambda: McaDmaOutputMode.BINARY,
         _prepare_psd_capture=lambda: None,
@@ -498,7 +500,9 @@ def test_mca_list_mode_series_writes_a_numbered_capture_every_run(
         "nlab.controllers.mca_controller.IIOMcaDmaWorker", _FakeListModeWorker
     )
     device = create_offline_digitizer(0)
-    streamer = SimpleNamespace(qualified_record_schema=lambda: "vdpp-zc-calc-q2.14-v1")
+    streamer = SimpleNamespace(
+        transport_identity=lambda: {"qualified_record_schema": "vdpp-zc-calc-q2.14-v1"},
+    )
     controller = MCAController(device.mca, mca_dma=cast(Any, streamer), channel=0)
     qtbot.addWidget(controller)
     try:

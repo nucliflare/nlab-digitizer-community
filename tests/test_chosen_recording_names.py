@@ -149,7 +149,9 @@ def _list_mode_owner(chosen: Path, role: CoincidenceRole) -> SimpleNamespace:
         _event_buffer=Mock(),
         _channel=0,
         _mca=Mock(),
-        _mca_dma=Mock(qualified_record_schema=lambda: "vdpp-zc-calc-q2.14-v1"),
+        _mca_dma=Mock(transport_identity=lambda: {
+            "qualified_record_schema": "vdpp-zc-calc-q2.14-v1",
+        }),
         _measurement_configuration=None,
         _output_mode=lambda: McaDmaOutputMode.BINARY,
         _prepare_psd_capture=lambda: None,

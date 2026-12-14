@@ -279,6 +279,11 @@ class SessionRecorder:
             raise ValueError("queue_capacity must be positive")
         self.directory = Path(directory)
         self._configuration = dict(configuration)
+        producers = configuration.get("mca_producers", {})
+        self._mca_producers = {
+            str(channel): dict(identity) for channel, identity in producers.items()
+            if isinstance(identity, Mapping)
+        } if isinstance(producers, Mapping) else {}
         self._application_version = application_version
         self._session_id = str(uuid4())
         self._started_utc = _utc_now()
@@ -557,6 +562,7 @@ class SessionRecorder:
             "replay": {
                 "mca_energy_mapping": "trapezoid_energy >> 2",
                 "mca_bins": 16384,
+                "mca_producers": self._mca_producers,
                 "list_mode_schema": VDPP_ZC_CALC_SCHEMA,
             },
         }
@@ -706,6 +712,14 @@ class SessionRecorder:
         group = h5.require_group(f"mca/ch{channel}/list_mode")
         dataset = group.get("events")
         if dataset is None:
+            identity = self._mca_producers.get(str(channel), {})
+            # The typed publisher carries decoded events. Its layout alone
+            # says nothing about the declaration on the originating board.
+            for key in ("record_schema", "record_schema_source", "decoder_selection"):
+                group.attrs[key] = identity.get(key, "unknown")
+            group.attrs["client_record_schema"] = identity.get(
+                "qualified_record_schema", VDPP_ZC_CALC_SCHEMA,
+            )
             dataset = _one_dimensional_dataset(
                 group,
                 "events",

@@ -2559,9 +2559,11 @@ class MCAController(QWidget):
         # consumed or a reader process starts.
         self._mca.validate_configuration()
         mode = self._output_mode()
-        schema_reader = getattr(self._mca_dma, "qualified_record_schema", None)
-        producer_schema = schema_reader() if callable(schema_reader) else None
-        if callable(schema_reader) and not producer_schema:
+        # Snapshot once before arm. Never look up producer attributes per batch.
+        identity = self._mca_dma.transport_identity()
+        selected = identity.get("qualified_record_schema")
+        producer_schema = str(selected) if selected else None
+        if not producer_schema:
             if mode is not McaDmaOutputMode.BINARY or self._psd_capture_enabled:
                 raise RuntimeError(
                     "Unrecognized list-mode producer. Use binary recording with PSD disabled; "
@@ -2621,9 +2623,10 @@ class MCAController(QWidget):
             and self._measurement_configuration is not None
             else {}
         )
-        if configuration:
+        if mode is not McaDmaOutputMode.ONLINE:
             measurement: dict[str, object] = {
                 "kind": "mca_listmode",
+                "producer_identity": identity,
                 "channel": self._channel,
                 "output_mode": mode.value,
                 "started_utc": datetime.now(UTC).isoformat(),
