@@ -348,7 +348,6 @@ class MainAppWindow(QMainWindow):
             else "Connect to a digitizer before using Disconnect Digitizer."
         )
         for action_name in (
-            "actionStartSessionRecording",
             "actionSaveSettings",
             "actionLoadSettings",
             "actionReconnectDevice",
@@ -357,6 +356,10 @@ class MainAppWindow(QMainWindow):
             action = getattr(self.ui, action_name, None)
             if action is not None:
                 action.setEnabled(live and available)
+        # _setup_ui runs before construction of the hardware controller.
+        controller = getattr(self, "_controller", None)
+        recording = getattr(controller, "session_recording", False) is True
+        self.ui.actionStartSessionRecording.setEnabled(live and available and not recording)
         self.ui.actionReconnectDevice.setToolTip(
             "Re-establish the current digitizer connection."
             if live
@@ -857,18 +860,34 @@ class MainAppWindow(QMainWindow):
         self.statusBar().showMessage(f"Recording session to {path}")
 
     def _on_stop_session_recording(self) -> None:
+        if self._closing:
+            return
         try:
-            path = self._controller.stop_session_recording()
+            path = self._controller.stop_session_recording(wait=False)
         except Exception as exc:
             logging.getLogger(__name__).exception("Finalizing session recording failed")
             QMessageBox.critical(self, "Session Recording", str(exc))
         else:
+            if self._controller.session_finalizing:
+                self.ui.actionStartSessionRecording.setEnabled(False)
+                self.ui.actionStopSessionRecording.setEnabled(False)
+                self.statusBar().showMessage("Finalizing session files…")
+
+                # Shutdown or a connection transition can collect the writer
+                # before this timer runs. Never stop a subsequent session.
+                def poll() -> None:
+                    if not self._closing and self._controller.session_finalizing:
+                        self._on_stop_session_recording()
+
+                QTimer.singleShot(100, poll)
+                return
             if path is not None:
                 self.statusBar().showMessage(f"Session finalized: {path}", 10_000)
-        finally:
-            active = self._controller.session_recording
-            self.ui.actionStartSessionRecording.setEnabled(not active)
-            self.ui.actionStopSessionRecording.setEnabled(active)
+        active = self._controller.session_recording
+        available = not self._connection_busy and not self._modbus_refresh_running
+        can_start = not active and not self._offline and available
+        self.ui.actionStartSessionRecording.setEnabled(can_start)
+        self.ui.actionStopSessionRecording.setEnabled(active)
 
     def _on_replay_session(self) -> None:
         folder = str(QSettings().value(_KEY_SESSION_FOLDER, "measurements"))

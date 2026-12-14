@@ -345,6 +345,52 @@ def test_incomplete_hash_manifest_is_rejected(tmp_path, change):
         SessionReplay(path)
 
 
+def test_gui_stop_detaches_subscribers_without_waiting_for_hashes(tmp_path, monkeypatch, qtbot):
+    import threading
+    from unittest.mock import Mock
+
+    from nlab.session import recorder
+    from tests._controller_harness import _bare_controller
+
+    hashing, release = threading.Event(), threading.Event()
+    hash_file = recorder._sha256
+
+    def blocked_hash(path):
+        hashing.set()
+        release.wait(2)
+        return hash_file(path)
+
+    monkeypatch.setattr(recorder, "_sha256", blocked_hash)
+    window = _bare_controller()
+    window.configuration_document = Mock(return_value={})
+    mca = Mock()
+    window._mca_controllers = [mca]
+    path = tmp_path / "async.nlab-session"
+    rec = SessionRecorder(path, {})
+    window._session_recorder = rec
+    app = Mock(
+        _controller=window, _closing=False, _offline=False,
+        _connection_busy=False, _modbus_refresh_running=False,
+    )
+    app._on_stop_session_recording = lambda: MainAppWindow._on_stop_session_recording(app)
+    try:
+        app._on_stop_session_recording()
+        qtbot.waitUntil(hashing.is_set)
+        assert not rec.is_recording
+        assert window.session_finalizing
+        mca.set_session_capture_enabled.assert_called_once_with(False)
+        app.ui.actionStopSessionRecording.setEnabled.assert_called_with(False)
+        app.ui.actionStartSessionRecording.setEnabled.assert_called_with(False)
+        with pytest.raises(RuntimeError, match="already active"):
+            window.start_session_recording(tmp_path / "second")
+    finally:
+        release.set()
+        rec._thread.join(5)
+    qtbot.waitUntil(lambda: not window.session_finalizing)
+    app.ui.actionStartSessionRecording.setEnabled.assert_called_with(True)
+    assert SessionReplay(path).integrity == "verified"
+
+
 def test_recorder_timeout_remains_invalid_after_late_hash(tmp_path, monkeypatch):
     import threading
 

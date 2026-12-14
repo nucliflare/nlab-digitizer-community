@@ -157,6 +157,7 @@ class MainWindowController:
         self._external_devices = ExternalDevices()
         self._thread: QThread | None = None
         self._session_recorder: SessionRecorder | None = None
+        self._finalizing_recorder: SessionRecorder | None = None
         self._session_replayer = SessionReplayCoordinator(self)
         self._replay_hardware_interlocked = False
         self._mca_event_buffers: dict[int, McaEventBuffer] = {}
@@ -1360,7 +1361,11 @@ class MainWindowController:
     @property
     def session_recording(self) -> bool:
         recorder = getattr(self, "_session_recorder", None)
-        return recorder is not None and recorder.is_recording
+        return self.session_finalizing or (recorder is not None and recorder.is_recording)
+
+    @property
+    def session_finalizing(self) -> bool:
+        return getattr(self, "_finalizing_recorder", None) is not None
 
     def start_session_recording(self, path: Path) -> Path:
         """Passively record all data already observed by this application."""
@@ -1368,7 +1373,7 @@ class MainWindowController:
             raise RuntimeError("session recording requires a live hardware connection")
         if self.session_replay is not None:
             raise RuntimeError("exit session replay before starting a recording")
-        if getattr(self, "_session_recorder", None) is not None:
+        if self.session_finalizing or getattr(self, "_session_recorder", None) is not None:
             raise RuntimeError("a session recording is already active")
         configuration = self.configuration_document()
         configuration["mca_producers"] = {
@@ -1403,7 +1408,16 @@ class MainWindowController:
         log.info("Session recording started: %s", path)
         return path
 
-    def stop_session_recording(self) -> Path | None:
+    def stop_session_recording(self, *, wait: bool = True) -> Path | None:
+        """Detach GUI producers once. Interactive callers poll the writer without joining."""
+        pending: SessionRecorder | None = getattr(self, "_finalizing_recorder", None)
+        if pending is not None:
+            if not wait and not pending.finished:
+                return None
+            try:
+                return pending.wait_stopped()
+            finally:
+                self._finalizing_recorder = None
         recorder = self._session_recorder
         if recorder is None:
             return None
@@ -1415,6 +1429,10 @@ class MainWindowController:
                 recorder.mark_integrity_issue("final_configuration_snapshot_failed")
                 final_configuration = None
             recorder.record_command("application", "stop_session_recording")
+            if not wait:
+                recorder.request_stop(final_configuration=final_configuration)
+                self._finalizing_recorder = recorder
+                return None
             path = recorder.stop(final_configuration=final_configuration)
         finally:
             for controller in self._mca_controllers:
@@ -1792,7 +1810,7 @@ class MainWindowController:
 
         # Producers are now quiet, so session subscribers can drain their
         # final complete DMA records before the manifest is finalized.
-        if getattr(self, "_session_recorder", None) is not None:
+        if self.session_finalizing or getattr(self, "_session_recorder", None) is not None:
             try:
                 self.stop_session_recording()
             except Exception:

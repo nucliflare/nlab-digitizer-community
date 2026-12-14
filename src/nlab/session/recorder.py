@@ -291,7 +291,6 @@ class SessionRecorder:
         self._queue: queue.Queue[object] = queue.Queue(maxsize=queue_capacity)
         self._stop_requested = threading.Event()
         self._ready = threading.Event()
-        self._finished = threading.Event()
         self._writer_error: dict[str, object] | None = None
         self._manifest_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -485,13 +484,14 @@ class SessionRecorder:
         timeout: float = 30.0,
     ) -> Path:
         """Detach producers, drain accepted records, and atomically finalize."""
+        self.request_stop(final_configuration=final_configuration)
+        return self.wait_stopped(timeout=timeout)
+
+    def request_stop(self, *, final_configuration: Mapping[str, object] | None = None) -> None:
+        """Stop admission immediately. The writer owns drain, hashing and publication."""
         with self._state_lock:
             if not self._accepting:
-                if self._writer_error is not None:
-                    raise RuntimeError("session recorder failed") from self.writer_error
-                if self._thread.is_alive():
-                    raise TimeoutError("session recorder is still finalizing")
-                return self.directory
+                return
         if final_configuration is not None:
             self.record_timeline(
                 "configuration_snapshot",
@@ -505,11 +505,20 @@ class SessionRecorder:
             self._accepting = False
         self._stop_requested.set()
         try:
-            self._queue.put(_STOP, timeout=min(timeout, 1.0))
+            self._queue.put_nowait(_STOP)
         except queue.Full:
             # The writer also observes _stop_requested and will finish after
             # draining the full queue; a missing sentinel is safe.
             pass
+
+    @property
+    def finished(self) -> bool:
+        return not self._thread.is_alive()
+
+    def wait_stopped(self, *, timeout: float = 30.0) -> Path:
+        """Collect the writer result after a stop request."""
+        if not self._stop_requested.is_set():
+            raise RuntimeError("session stop has not been requested")
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
             with self._manifest_lock:
@@ -653,7 +662,6 @@ class SessionRecorder:
                 log.exception("Failed to update the incomplete session manifest")
         finally:
             self._ready.set()
-            self._finished.set()
 
     def _write_item(
         self,
