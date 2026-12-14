@@ -163,6 +163,9 @@ def validate_channel_topology(
     """A flat channel number can identify a different supply after a reconnect."""
     connection = _mapping(settings, "connection")
     saved = connection.get("digitizers")
+    if not endpoints and saved == []:
+        # A transport-free workspace has display channels but no board addresses.
+        return
     if saved is None:
         if len(endpoints) > 1:
             raise ValueError("Missing channel topology for a multi-digitizer workspace")
