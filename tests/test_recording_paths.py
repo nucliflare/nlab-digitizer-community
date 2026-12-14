@@ -50,6 +50,14 @@ def test_existing_recordings_are_never_reused(tmp_path: Path, frozen_clock: None
     assert first.read_bytes() == b"earlier capture"
 
 
+def test_binary_mca_reserves_capture_metadata_name(tmp_path):
+    from nlab.controllers.mca_controller import MCAController
+
+    (tmp_path / "ch0.json").write_text("{}")
+    path = MCAController._available_filepath(tmp_path / "ch0.bin", binary_yaml=True)
+    assert path.name == "ch0_001.bin"
+
+
 def test_a_leftover_sidecar_also_blocks_a_name(tmp_path: Path) -> None:
     (tmp_path / "ch0.run.json").write_text("{}")
     assert available_path(tmp_path / "ch0.bin", sidecar_suffixes=(".run.json",)).name == (

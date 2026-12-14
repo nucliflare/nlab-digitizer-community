@@ -2505,7 +2505,9 @@ class MCAController(QWidget):
     @staticmethod
     def _sidecar_suffixes(mode: McaDmaOutputMode) -> tuple[str, ...]:
         """Files written next to a capture; a new capture must not reuse them."""
-        return (".run.json", ".yaml") if mode is McaDmaOutputMode.BINARY else (".run.json",)
+        if mode is McaDmaOutputMode.BINARY:
+            return (".run.json", ".yaml", ".json")
+        return (".run.json",)
 
     @staticmethod
     def _available_filepath(path: Path, *, binary_yaml: bool) -> Path:
@@ -2549,7 +2551,7 @@ class MCAController(QWidget):
             log.info("MCA DMA: user selected filepath: %s", self._dma_filepath)
 
     def _start_with_dma(self) -> None:
-        from nlab.utils.settings_io import configuration_yaml, write_configuration
+        from nlab.utils.settings_io import configuration_yaml
 
         if self._mca_dma is None:
             raise RuntimeError("IIO MCA list-mode DMA is unavailable")
@@ -2640,7 +2642,8 @@ class MCAController(QWidget):
                             mca_settings["dma_enabled"] = True
         embedded_configuration = configuration_yaml(configuration)
         if filepath is not None and mode is McaDmaOutputMode.BINARY:
-            write_configuration(filepath.with_suffix(".yaml"), configuration)
+            with filepath.with_suffix(".yaml").open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(embedded_configuration)
 
         # Pulse-processor fields are immutable while list_buffer_active is
         # set, so apply the duration before the worker's first read creates

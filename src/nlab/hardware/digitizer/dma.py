@@ -663,7 +663,7 @@ def _write_iio_mca_metadata(
         metadata["continuity_valid"] = bool(final_status.get("continuity_valid", False))
     if identity is not None:
         metadata["producer_identity"] = identity
-    with metadata_path.open("w", encoding="utf-8") as handle:
+    with metadata_path.open("x", encoding="utf-8") as handle:
         json.dump(metadata, handle, indent=2, sort_keys=True)
         handle.write("\n")
     return metadata_path
@@ -1337,6 +1337,8 @@ class IIOMcaDmaStreamer:
         deadtime_before = int(baseline_reader()) if callable(baseline_reader) else None
 
         if filepath is not None:
+            if output_mode is McaDmaOutputMode.BINARY and filepath.with_suffix(".json").exists():
+                raise FileExistsError(filepath.with_suffix(".json"))
             writer = McaCaptureWriter(
                 path=filepath,
                 mode=output_mode,
