@@ -69,11 +69,12 @@ class MCAWorker(BaseWorker):
         # pp_debug_snapshot_read() only toggles its publication semaphore for
         # the copy and keeps no other state (vdpp-pulse-processor.c).
         self.read_debug_waveforms = True
+        # A close can queue STOP as soon as the worker moves to its thread.
+        self.request_stop.connect(self._stop)
 
     def run(self) -> None:
         self._timer = QTimer()
         self._timer.timeout.connect(self._tick)
-        self.request_stop.connect(self._stop)
         self.change_interval.connect(self._set_interval)
         if self._paused:
             self._timer.setInterval(self._interval_ms)

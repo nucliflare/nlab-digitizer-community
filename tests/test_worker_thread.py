@@ -6,12 +6,34 @@ import logging
 import threading
 import time
 from typing import Any
+from unittest.mock import Mock
 
+import pytest
 from PySide6.QtCore import QObject, QThread
 from pytestqt.qtbot import QtBot
 
 from nlab.workers.base_worker import BaseWorker
+from nlab.workers.external_device_worker import ExternalDeviceWorker
+from nlab.workers.mca_worker import MCAWorker
+from nlab.workers.psu_worker import PSUWorker
 from nlab.workers.worker_thread import create_worker_thread, join_worker_thread
+
+
+@pytest.mark.parametrize("poller", [MCAWorker, PSUWorker, ExternalDeviceWorker])
+def test_poller_accepts_stop_before_run_connects_its_timer(qtbot: QtBot, poller: type) -> None:
+    owner = QObject()
+    options = {"read_sipm": False} if poller is PSUWorker else {}
+    worker = poller(Mock(), interval_ms=10_000, **options)
+    thread = create_worker_thread(owner, worker, on_finished=lambda _: None)
+    # Reproduce an immediate close after moveToThread, before run() gets CPU.
+    worker.request_stop.emit()
+    thread.start()
+    try:
+        assert thread.wait(2000)
+    finally:
+        if thread.isRunning():
+            worker.request_stop.emit()
+            join_worker_thread(thread, label="test poller")
 
 
 class _BlockingWorker(BaseWorker):

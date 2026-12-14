@@ -53,13 +53,13 @@ class PSUWorker(BaseWorker):
         self._t0 = 0.0
         self._timer: QTimer | None = None
         self._finished = False
+        self.request_stop.connect(self._stop)
 
     def run(self) -> None:
         self._t0 = time.monotonic()
         self._timer = QTimer()
         self._timer.timeout.connect(self._tick)
         self.change_interval.connect(self._set_interval)
-        self.request_stop.connect(self._stop)
         if self._paused:
             self._timer.setInterval(self._interval_ms)
         else:

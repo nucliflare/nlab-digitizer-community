@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Original records are preserved in all capture formats.
 - Coincidence replay respects hidden MCA regions and reads the energy bin
   setting from both native and older session configurations.
+- Closing immediately after starting MCA, PSU or external device polling
+  now delivers the stop request even while the worker is starting.
 
 ## [0.9.14] — 2026-12-14
 
