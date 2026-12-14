@@ -674,6 +674,21 @@ def test_factory_opens_dpp_and_ids_backends_concurrently(
     assert result.capabilities.ids
 
 
+@pytest.mark.parametrize("failure", ["hv", "dpp"])
+def test_digitizer_close_attempts_both_transports_on_error(failure):
+    from nlab.hardware.digitizer.digitizer import Digitizer
+
+    backend, ids = Mock(), Mock()
+    device = Digitizer(backend, ids)
+    device.hv = Mock()
+    operation = device.hv.safe_shutdown if failure == "hv" else backend.close
+    operation.side_effect = OSError(failure)
+    with pytest.raises(OSError, match=failure):
+        device.close()
+    backend.close.assert_called_once_with()
+    ids.close.assert_called_once_with()
+
+
 def test_factory_closes_ids_when_dpp_open_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     from nlab.hardware.digitizer import digitizer
 

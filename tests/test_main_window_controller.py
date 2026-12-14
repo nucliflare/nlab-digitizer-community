@@ -864,6 +864,22 @@ def test_settings_preflight_precedes_every_write(change, tmp_path):
     window._devices[0].scope.set_trigger_level.assert_not_called()
 
 
+def test_shutdown_closes_remaining_channels_after_one_close_fails():
+    window = _bare_controller()
+    window.clear_session_replay = window._save_dock_state = window._stop_all_workers = Mock()
+    for name in ("energy_calibration", "dose_calibration", "mca_peak_analysis",
+                 "psd_readback", "current_capture", "waveform_analysis"):
+        setattr(window, f"_{name}_dialog", None)
+    window._external_devices = Mock()
+    first, second = Mock(), Mock()
+    first.close.side_effect = OSError("connection lost")
+    window._devices = [first, second]
+    window.shutdown()
+    second.close.assert_called_once_with()
+    window._external_devices.close.assert_called_once_with()
+    assert not window._devices
+
+
 def test_session_recording_attaches_buffers_and_enables_mca_publication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1887,8 +1887,7 @@ class MainWindowController:
         self._stop_all_workers()
 
         log.info("Shutdown: closing hardware connections")
-        for device in self._devices:
-            device.close()
+        self._close_connection_devices(self._devices, context="Shutdown")
         self._devices.clear()
         self._external_devices.close()
         log.info("Shutdown complete")
@@ -2018,9 +2017,7 @@ class MainWindowController:
                         try:
                             replacement.reconnect_off(previous)
                         finally:
-                            panel = self._psu_controller_by_device.get(index) if hasattr(
-                                self, "_psu_controller_by_device"
-                            ) else None
+                            panel = getattr(self, "_psu_controller_by_device", {}).get(index)
                             if panel is not None:
                                 panel.refresh_output_state()
         except Exception:
