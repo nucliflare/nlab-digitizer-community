@@ -1,5 +1,6 @@
 name: build
 on:
+  pull_request: {}
   push:
     branches: ["chore/build-*"]
     tags: ["v*"]
@@ -94,19 +95,22 @@ jobs:
         run: ${{ matrix.venv-python }} -X faulthandler -m pytest -vv -o faulthandler_timeout=60 --basetemp=.pytest-tmp
 
       - name: Build
+        if: github.event_name != 'pull_request'
         run: ${{ matrix.venv-python }} scripts/build_pyinstaller_reviewed.py --clean
 
       - name: Package build (Linux)
-        if: matrix.name == 'ubuntu'
+        if: github.event_name != 'pull_request' && matrix.name == 'ubuntu'
         run: tar -czf ${{ matrix.package }} -C dist nlab
 
       - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
         with:
           name: nlab-${{ matrix.name }}
           path: ${{ matrix.package }}
           if-no-files-found: error
 
   build-lmde7:
+    if: github.event_name != 'pull_request'
     uses: ./.github/workflows/build-lmde7.yaml
 
   release:
