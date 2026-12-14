@@ -281,6 +281,70 @@ def test_session_records_streams_and_replays_mca_deterministically(tmp_path: Pat
     assert coincidence_intervals[0][1] is not None
 
 
+def test_session_groups_dma_writes_without_merging_replay_entries(tmp_path, monkeypatch):
+    # Supply a fixed burst in one drain, independent of writer scheduling.
+    frames = [
+        ScopeDmaFrame(i, 1000 + i, np.full(n, i), ScopeDmaGeometry.legacy(4 + n))
+        for i, n in enumerate([4, 8] * 65)
+    ]
+    events = _events()
+    scope_drains = iter([frames])
+    monkeypatch.setattr("nlab.session.recorder._MCA_WRITE_BYTES", events.nbytes)
+    mca_drains = iter([[(300, events[:2]), (701, events[2:]), (800, events[:1])]])
+    monkeypatch.setattr(ScopeFrameBuffer, "drain", lambda self: (next(scope_drains, []), 0))
+    monkeypatch.setattr(McaEventBuffer, "drain_timed", lambda self: (next(mca_drains, []), 0))
+    writes = []
+    resize = h5py.Dataset.resize
+
+    def track_resize(dataset, *args, **kwargs):
+        writes.append(dataset.name)
+        return resize(dataset, *args, **kwargs)
+
+    monkeypatch.setattr(h5py.Dataset, "resize", track_resize)
+    path = tmp_path / "burst"
+    SessionRecorder(
+        path, {},
+        scope_frame_buffers={0: ScopeFrameBuffer()},
+        mca_event_buffers={1: McaEventBuffer()},
+    ).stop()
+    with h5py.File(path / "streams.h5") as h5:
+        scope = h5["scope/ch0/dma"]
+        rows = scope["frames"][:]
+        np.testing.assert_array_equal(rows["sequence"], np.arange(len(frames)))
+        np.testing.assert_array_equal(rows["host_monotonic_ns"], rows["sequence"] + 1000)
+        np.testing.assert_array_equal(rows["device_timestamp"], rows["sequence"])
+        np.testing.assert_array_equal(rows["sample_count"], [4, 8] * 65)
+        offsets = np.cumsum([0, *rows["sample_count"][:-1]])
+        np.testing.assert_array_equal(rows["sample_offset"], offsets)
+        expected = np.concatenate([f.samples for f in frames])
+        np.testing.assert_array_equal(scope["samples"][:], expected)
+        mca = h5["mca/ch1/list_mode"]
+        np.testing.assert_array_equal(mca["events"][:], np.concatenate([events, events[:1]]))
+        batches = mca["batches"][:]
+        np.testing.assert_array_equal(batches["sequence"], [0, 1, 2])
+        np.testing.assert_array_equal(batches["host_monotonic_ns"], [300, 701, 800])
+        np.testing.assert_array_equal(batches["event_offset"], [0, 2, 5])
+        np.testing.assert_array_equal(batches["event_count"], [2, 3, 1])
+        for dataset in (scope["frames"], mca["events"], mca["batches"]):
+            assert dataset.attrs["committed_records"] == len(dataset)
+        assert 0 < writes.count(scope["samples"].name) < len(frames)
+        assert writes.count(mca["events"].name) == 2
+
+
+def test_session_reports_dropped_dma_counts_by_channel(tmp_path):
+    mca, scope = McaEventBuffer(), ScopeFrameBuffer()
+    path = tmp_path / "overrun"
+    rec = SessionRecorder(path, {}, mca_event_buffers={1: mca}, scope_frame_buffers={0: scope})
+    mca.add_dropped(1024)
+    scope.add_dropped(7)
+    rec.stop()
+
+    doc = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    assert doc["integrity"] == "invalid"
+    assert doc["stream_counts"]["mca_ch1_subscriber_dropped_records"] == 1024
+    assert doc["stream_counts"]["scope_ch0_subscriber_dropped_frames"] == 7
+
+
 def test_session_keeps_each_producer_declaration_separate_from_decoder(tmp_path):
     publishers = {0: McaEventBuffer(), 2: McaEventBuffer()}
     schema = "vdpp-zc-calc-q2.14-v1"

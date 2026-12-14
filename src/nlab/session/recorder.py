@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
+from itertools import batched
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -33,7 +34,11 @@ from nlab.hardware.digitizer.dma import (
     ScopeDmaFrame,
     ScopeFrameBuffer,
 )
-from nlab.hardware.digitizer.iio_listmode import IIO_LM_EVENT_DTYPE, VDPP_ZC_CALC_SCHEMA
+from nlab.hardware.digitizer.iio_listmode import (
+    IIO_LM_EVENT_DTYPE,
+    VDPP_ZC_CALC_SCHEMA,
+    concatenate_events,
+)
 from nlab.hardware.digitizer.reader_process import error_info, rebuild_error
 from nlab.utils.settings_io import configuration_yaml
 
@@ -49,6 +54,8 @@ SESSION_MEMBERS = {
 }
 
 _STOP = object()
+_MCA_WRITE_BYTES = 1 << 20
+_SCOPE_WRITE_FRAMES = 128
 _MCA_CHECKPOINT_DTYPE = np.dtype(
     [
         ("sequence", "<u8"),
@@ -289,6 +296,7 @@ class SessionRecorder:
         self._started_utc = _utc_now()
         self._started_monotonic_ns = time.monotonic_ns()
         self._queue: queue.Queue[object] = queue.Queue(maxsize=queue_capacity)
+        self._wake = threading.Event()
         self._stop_requested = threading.Event()
         self._ready = threading.Event()
         self._writer_error: dict[str, object] | None = None
@@ -300,8 +308,6 @@ class SessionRecorder:
         self._stream_counts: dict[str, int] = {}
         self._mca_subscriptions: dict[int, tuple[McaEventBuffer, McaEventBuffer]] = {}
         self._scope_subscriptions: dict[int, tuple[ScopeFrameBuffer, ScopeFrameBuffer]] = {}
-        self._mca_drop_totals: dict[int, int] = {}
-        self._scope_drop_totals: dict[int, int] = {}
         self._timeline_sequence = 0
 
         self.directory.mkdir(parents=False, exist_ok=False)
@@ -324,12 +330,12 @@ class SessionRecorder:
             mca_subscriber = McaEventBuffer(max_batches=512)
             mca_publisher.subscribe(mca_subscriber)
             self._mca_subscriptions[int(channel)] = (mca_publisher, mca_subscriber)
-            self._mca_drop_totals[int(channel)] = 0
         for channel, scope_publisher in (scope_frame_buffers or {}).items():
-            scope_subscriber = ScopeFrameBuffer(max_frames=512)
+            scope_subscriber = ScopeFrameBuffer(
+                max_frames=512, wake=self._wake, wake_frames=_SCOPE_WRITE_FRAMES,
+            )
             scope_publisher.subscribe(scope_subscriber)
             self._scope_subscriptions[int(channel)] = (scope_publisher, scope_subscriber)
-            self._scope_drop_totals[int(channel)] = 0
 
         self._thread = threading.Thread(
             target=self._writer_main,
@@ -510,6 +516,7 @@ class SessionRecorder:
             # The writer also observes _stop_requested and will finish after
             # draining the full queue; a missing sentinel is safe.
             pass
+        self._wake.set()
 
     @property
     def finished(self) -> bool:
@@ -538,6 +545,7 @@ class SessionRecorder:
             except queue.Full:
                 self._queue_dropped += 1
                 self._integrity_reasons.add("recorder_queue_overflow")
+        self._wake.set()
 
     def _mark_invalid(self, reason: str) -> None:
         with self._state_lock:
@@ -609,8 +617,13 @@ class SessionRecorder:
                 last_flush = time.monotonic()
                 stopping = False
                 while not stopping:
+                    # Scope bursts wake the writer without taking a control queue
+                    # slot. The timeout covers sparse waveforms and MCA batches.
+                    if self._queue.empty():
+                        self._wake.wait(timeout=0.05)
+                    self._wake.clear()
                     try:
-                        item = self._queue.get(timeout=0.05)
+                        item = self._queue.get_nowait()
                     except queue.Empty:
                         item = None
                     if item is _STOP:
@@ -687,35 +700,38 @@ class SessionRecorder:
     def _drain_dma_buffers(self, h5: h5py.File) -> None:
         for channel, (_mca_publisher, mca_subscriber) in self._mca_subscriptions.items():
             batches, dropped = mca_subscriber.drain_timed()
-            previous = self._mca_drop_totals[channel]
-            if dropped > previous:
-                self._mark_invalid(f"mca_ch{channel}_subscriber_dropped_records")
-                self._mca_drop_totals[channel] = dropped
-            for received_ns, events in batches:
-                self._write_mca_events(
-                    h5,
-                    channel,
-                    events,
-                    host_monotonic_ns=received_ns,
-                )
+            # MCA reports a running total. Scope resets its counter at each drain.
+            if dropped:
+                reason = f"mca_ch{channel}_subscriber_dropped_records"
+                if dropped > self._stream_counts.get(reason, 0):
+                    self._stream_counts[reason] = dropped
+                    self._mark_invalid(reason)
+            # Limit temporary copies. A large IPC batch goes straight to HDF5.
+            start = size = 0
+            for i, (_, events) in enumerate(batches):
+                if i > start and size + events.nbytes > _MCA_WRITE_BYTES:
+                    self._write_mca_events(h5, channel, batches[start:i])
+                    start, size = i, 0
+                size += events.nbytes
+            if batches:
+                self._write_mca_events(h5, channel, batches[start:])
         for channel, (
             _scope_publisher,
             scope_subscriber,
         ) in self._scope_subscriptions.items():
             frames, dropped = scope_subscriber.drain()
             if dropped:
-                self._scope_drop_totals[channel] += dropped
-                self._mark_invalid(f"scope_ch{channel}_subscriber_dropped_frames")
-            for frame in frames:
-                self._write_scope_dma_frame(h5, channel, frame)
+                reason = f"scope_ch{channel}_subscriber_dropped_frames"
+                self._stream_counts[reason] = self._stream_counts.get(reason, 0) + dropped
+                self._mark_invalid(reason)
+            for chunk in batched(frames, _SCOPE_WRITE_FRAMES):
+                self._write_scope_dma_frames(h5, channel, chunk)
 
     def _write_mca_events(
         self,
         h5: h5py.File,
         channel: int,
-        events: np.ndarray,
-        *,
-        host_monotonic_ns: int,
+        pending: list[tuple[int, np.ndarray]],
     ) -> None:
         group = h5.require_group(f"mca/ch{channel}/list_mode")
         dataset = group.get("events")
@@ -743,15 +759,16 @@ class SessionRecorder:
         assert isinstance(dataset, h5py.Dataset)
         batches = group["batches"]
         assert isinstance(batches, h5py.Dataset)
-        typed = np.asarray(events, dtype=IIO_LM_EVENT_DTYPE).reshape(-1)
-        offset = _append(dataset, typed)
-        row = np.zeros(1, dtype=_MCA_EVENT_BATCH_DTYPE)
-        row["sequence"] = len(batches)
-        row["host_monotonic_ns"] = host_monotonic_ns
-        row["host_utc_ns"] = time.time_ns()
-        row["event_offset"] = offset
-        row["event_count"] = len(typed)
-        _append(batches, row)
+        rows = np.empty(len(pending), dtype=_MCA_EVENT_BATCH_DTYPE)
+        sequence, offset = len(batches), len(dataset)
+        payload = []
+        for i, (received_ns, events) in enumerate(pending):
+            typed = np.asarray(events, dtype=IIO_LM_EVENT_DTYPE).reshape(-1)
+            rows[i] = (sequence + i, received_ns, time.time_ns(), offset, len(typed))
+            payload.append(typed)
+            offset += len(typed)
+        _append(dataset, concatenate_events(payload))
+        _append(batches, rows)
         dataset.attrs["committed_records"] = int(dataset.shape[0])
         batches.attrs["committed_records"] = int(batches.shape[0])
         self._stream_counts[f"mca_ch{channel}_list_mode_events"] = int(dataset.shape[0])
@@ -808,11 +825,11 @@ class SessionRecorder:
         checkpoints.attrs["committed_records"] = int(checkpoints.shape[0])
         self._stream_counts[f"mca_ch{item.channel}_readbacks"] = int(checkpoints.shape[0])
 
-    def _write_scope_dma_frame(
+    def _write_scope_dma_frames(
         self,
         h5: h5py.File,
         channel: int,
-        frame: ScopeDmaFrame,
+        frames: tuple[ScopeDmaFrame, ...],
     ) -> None:
         group = h5.require_group(f"scope/ch{channel}/dma")
         rows = group.get("frames")
@@ -822,21 +839,29 @@ class SessionRecorder:
         assert isinstance(rows, h5py.Dataset)
         samples = group["samples"]
         assert isinstance(samples, h5py.Dataset)
-        row = np.zeros(1, dtype=_SCOPE_FRAME_DTYPE)
-        geometry = frame.geometry
-        row["sequence"] = len(rows)
-        row["host_monotonic_ns"] = frame.received_ns
-        row["host_utc_ns"] = time.time_ns()
-        row["device_timestamp"] = frame.timestamp
-        row["sample_offset"] = _append(samples, frame.samples)
-        row["sample_count"] = len(frame.samples)
-        row["buffer_samples"] = geometry.buffer_samples
-        row["frame_samples"] = geometry.frame_samples
-        row["waveform_samples"] = geometry.waveform_samples
-        row["sample_decimation"] = geometry.sample_decimation
-        row["sample_period_ns"] = geometry.sample_period_ns
-        row["padding_bytes"] = geometry.padding_bytes
-        _append(rows, row)
+        entries = np.empty(len(frames), dtype=_SCOPE_FRAME_DTYPE)
+        sequence, offset = len(rows), len(samples)
+        for i, frame in enumerate(frames):
+            geometry = frame.geometry
+            row = entries[i]
+            row["sequence"] = sequence + i
+            row["host_monotonic_ns"] = frame.received_ns
+            row["host_utc_ns"] = time.time_ns()
+            row["device_timestamp"] = frame.timestamp
+            row["sample_offset"] = offset
+            row["sample_count"] = len(frame.samples)
+            row["buffer_samples"] = geometry.buffer_samples
+            row["frame_samples"] = geometry.frame_samples
+            row["waveform_samples"] = geometry.waveform_samples
+            row["sample_decimation"] = geometry.sample_decimation
+            row["sample_period_ns"] = geometry.sample_period_ns
+            row["padding_bytes"] = geometry.padding_bytes
+            offset += len(frame.samples)
+        payload = frames[0].samples if len(frames) == 1 else np.concatenate(
+            [frame.samples for frame in frames]
+        )
+        _append(samples, payload)
+        _append(rows, entries)
         rows.attrs["committed_records"] = int(rows.shape[0])
         self._stream_counts[f"scope_ch{channel}_dma_frames"] = int(rows.shape[0])
 

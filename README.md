@@ -146,6 +146,13 @@ Keep the YAML and JSON files with each binary recording. Use **File → Convert
 Binary to HDF5** to convert in the background. Choose a new destination. You
 can cancel the operation without publishing a partial HDF5 file.
 
+**Session Recording** writes groups of Scope frames and MCA event batches to
+`streams.h5` in the background. Replay keeps each frame and batch with its
+original arrival time. If the session falls behind, `manifest.json` marks it
+invalid. Look up the corresponding `integrity_reasons` key in `stream_counts`
+for the number of dropped Scope frames or MCA records per channel. Check the
+separate binary capture's continuity independently.
+
 **Stop Session Recording** detaches the recorder from incoming data and lets
 the writer finish the session in the background. Wait for the finalization
 message before moving the folder, starting a new session or opening replay.
@@ -189,6 +196,34 @@ uv run python examples/mca_listmode_dma_diagnostic.py --host 192.168.10.128 --du
 Both widgets render offscreen by default. Allow time for STOP to drain the
 remaining frames. For a 30-minute test use `--duration-s 1800` and check free
 space first. A 32 MB/s recording needs about 58 GB.
+
+#### Compare with a controlled pulse source
+
+On the DT5810 bench, OUT1 feeds CH0 and OUT2 feeds CH1. Check that the outputs
+are idle and the levels suit the inputs. Use the remote client's
+`throughput.yaml` for OUT1 or `coincidence_pair.yaml` with
+`correlation.mode=DISABLED` for independent channels. For the short negative
+pulse test set `output.invert=true`, `energy.energy_volts=0.3`,
+`shape.rise_time=8` and `shape.fall_time=40` on each active channel.
+The reference MCA setup uses negative polarity, CR2-RC2 triggering with
+`trigger_level_raw=-720`, 128 samples per frame, 32 pretrigger samples and a
+44-sample Charge Comparison window. Check the threshold for your input gain.
+
+1. Select `time.mode=CONSTANT` and set `time.rate_hz`. Program the generator
+   with a short, count-limited run before arming MCA. Check the active outputs
+   and settings, then stop them.
+2. Start session recording and arm list mode with binary recording. Once all
+   readers are ready, run the preloaded signal for a fixed time. Save each
+   output's final report before stopping it. Discard runs with `usable=false`.
+3. Stop acquisition and let DMA drain before stopping the session. Compare
+   `emitted_events` with the stopped histogram integral. For transport, check
+   the continuity diagnostics and compare the HDF5 events with the NDMA payload
+   after the header. A frame can include control records and padding.
+4. Repeat with `time.mode=POISSON` at the same rate to test short pulse
+   intervals. Keep the two results separate. A histogram deficit alone cannot
+   establish a transport loss. Repeat with list mode off to isolate MCA
+   counting. If you vary the MCA frame length, check the peak position and
+   shape as well as the count before using a shorter frame.
 
 ## Help and examples
 

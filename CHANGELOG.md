@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The MCA list-mode reader reuses immutable frames for binary recording and
   preview delivery. Live PSD, HDF5 and ROOT combine packed event batches with
   fewer copies. File layouts, queue limits and drop accounting are unchanged.
+- Session recording groups Scope waveforms and MCA list-mode batches into
+  fewer HDF5 writes while preserving replay timing and batch boundaries.
+  The manifest now reports dropped Scope frames and MCA records per channel
+  when a session subscriber loses data.
 
 ## [0.9.14] — 2026-12-14
 

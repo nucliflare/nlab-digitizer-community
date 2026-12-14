@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import random
 import struct
+import threading
 import time
 
 import numpy as np
@@ -258,6 +259,23 @@ def test_frame_buffer_batch_publish_equals_per_frame_append() -> None:
     assert actual_dropped == expected_dropped == 44
     assert [f.timestamp for f in actual_frames] == [f.timestamp for f in expected_frames]
     assert batched_subscriber.drain()[1] == 200
+
+
+def test_scope_buffer_wakes_consumer_when_a_write_batch_is_ready() -> None:
+    wake = threading.Event()
+    buf = ScopeFrameBuffer(max_frames=8, wake=wake, wake_frames=2)
+    records, stamps = _records(5, 3)
+    buf.append_records(records[:1], GEOMETRY, stamps[:1])
+    assert not wake.is_set()
+    buf.append_records(records[1:], GEOMETRY, stamps[1:])
+    assert wake.is_set()
+    wake.clear()
+    frames, dropped = buf.drain()
+    assert len(frames) == 3 and not dropped
+    buf.append(frames[0])
+    assert not wake.is_set()
+    buf.append(frames[1])
+    assert wake.is_set()
 
 
 def test_large_batch_ingest_is_fast() -> None:

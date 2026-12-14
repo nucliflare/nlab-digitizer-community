@@ -363,11 +363,21 @@ class ScopeDmaFrame:
 
 
 class ScopeFrameBuffer:
-    """Bounded non-blocking hand-off queue for live Scope DMA consumers."""
+    """Bounded non-blocking hand-off queue for live Scope DMA consumers.
 
-    def __init__(self, max_frames: int = 256) -> None:
+    An optional wake event signals a full write batch. The consumer clears
+    the event before draining so a later publication can wake it again.
+    """
+
+    def __init__(
+        self, max_frames: int = 256, *, wake: threading.Event | None = None, wake_frames: int = 1,
+    ) -> None:
         if max_frames <= 0:
             raise ValueError("max_frames must be positive")
+        if not 1 <= wake_frames <= max_frames:
+            raise ValueError("wake_frames must be within the buffer capacity")
+        self._wake = wake
+        self._wake_frames = wake_frames
         self._max_frames = max_frames
         self._frames: deque[ScopeDmaFrame] = deque()
         self._lock = threading.Lock()
@@ -387,6 +397,8 @@ class ScopeFrameBuffer:
                 self._frames.popleft()
                 self._dropped_frames += 1
             self._frames.append(copied)
+            if self._wake is not None and len(self._frames) == self._wake_frames:
+                self._wake.set()
             subscribers = tuple(self._subscribers)
         for subscriber in subscribers:
             subscriber.append(frame)
@@ -425,6 +437,11 @@ class ScopeFrameBuffer:
                 self._frames.popleft()
                 self._dropped_frames += 1
             self._frames.extend(frames)
+            if (
+                self._wake is not None
+                and len(self._frames) - keep < self._wake_frames <= len(self._frames)
+            ):
+                self._wake.set()
             subscribers = tuple(self._subscribers)
         for subscriber in subscribers:
             subscriber.append_records(records, geometry, received_ns)
