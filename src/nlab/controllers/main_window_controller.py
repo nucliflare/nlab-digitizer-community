@@ -2743,7 +2743,9 @@ class MainWindowController:
             apply_channel_hardware,
             channel_application_entry,
             channel_entry,
+            prepare_channel_hardware,
             read_configuration,
+            validate_channel_topology,
             validate_configuration_version,
         )
 
@@ -2759,18 +2761,27 @@ class MainWindowController:
             )
             log.warning("Loaded legacy settings into the first connected channel")
         else:
+            validate_channel_topology(document, [
+                (endpoint.host, endpoint.port, endpoint.channels) for endpoint in self._endpoints
+            ])
+            pending = []
             for idx, device in enumerate(self._devices):
                 channel = self._display_channel(idx)
                 hardware = channel_entry(document, channel)
                 if hardware is None:
                     log.warning("No settings found for channel %s", channel)
                     continue
-                apply_channel_hardware(
-                    device.scope,
-                    device.mca if device.mca_available() else None,
-                    device.hv,
-                    hardware,
-                )
+                mca = device.mca if device.mca_available() else None
+                apply = prepare_channel_hardware(device.scope, mca, device.hv, hardware)
+                pending.append((idx, apply))
+            for idx, apply in pending:
+                try:
+                    apply()
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Hardware update stopped at {self._channel_label(idx)}. "
+                        f"Earlier channels may already have changed. {exc}"
+                    ) from exc
 
         for idx, device in enumerate(self._devices):
             self._scope_controllers[idx].reload_hardware_state()

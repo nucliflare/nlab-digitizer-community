@@ -46,6 +46,23 @@ def test_configuration_round_trip_keeps_channels_and_application_separate(
     assert channel_entry(loaded, 1) is None
 
 
+@pytest.mark.parametrize("version", [3, 4, 5])
+def test_numeric_yaml_channel_keys_are_normalized(tmp_path, version):
+    from nlab.utils.settings_io import channel_application_entry, channel_entry
+
+    path = tmp_path / "channels.yaml"
+    doc = {"format_version": version, "hardware": {"channels": {0: {"scope": {}}}},
+           "application": {"channels": {0: {"psd": {}}}}}
+    path.write_text(yaml.safe_dump(doc))
+    loaded = read_configuration(path)
+    assert channel_entry(loaded, 0) == {"scope": {}}
+    assert channel_application_entry(loaded, 0) == {"psd": {}}
+    doc["hardware"]["channels"]["0"] = {}
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ValueError, match="duplicate"):
+        read_configuration(path)
+
+
 def test_read_configuration_rejects_non_mapping_yaml(tmp_path: Path) -> None:
     path = tmp_path / "bad.yaml"
     path.write_text("- not\n- a\n- mapping\n", encoding="utf-8")

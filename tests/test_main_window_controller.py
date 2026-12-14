@@ -835,6 +835,35 @@ def _bare_controller() -> MainWindowController:
     return controller
 
 
+@pytest.mark.parametrize("change", ["order", "channel"])
+def test_settings_preflight_precedes_every_write(change, tmp_path):
+    from nlab.utils.settings_io import write_configuration
+
+    window = _bare_controller()
+    window._offline = False
+    window._coincidence_controller = None
+    window._devices = [Mock(), Mock()]
+    window._endpoints = [main_window_module.DigitizerEndpoint(host, 30431, 1)
+                         for host in ("b", "a")]
+    hosts = ("a", "b") if change == "order" else ("b", "a")
+    path = tmp_path / "new.yaml"
+    write_configuration(path, {
+        "format_version": 5,
+        "connection": {
+            "digitizers": [{"id": f"D{i}", "ip": host, "port": 30431, "channels": 1}
+                           for i, host in enumerate(hosts, 1)],
+            "channel_topology": {"0": "D1:CH0", "1": "D2:CH0"},
+        },
+        "hardware": {"channels": {
+            "0": {"scope": {"trigger_level": 12}},
+            "1": {"psu": {"hv_compens_mode": 3}} if change == "channel" else {},
+        }},
+    })
+    with pytest.raises(ValueError, match="topology" if change == "order" else "compensation"):
+        window.load_all_settings(path)
+    window._devices[0].scope.set_trigger_level.assert_not_called()
+
+
 def test_session_recording_attaches_buffers_and_enables_mca_publication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
