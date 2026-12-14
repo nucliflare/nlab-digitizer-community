@@ -163,6 +163,10 @@ separate binary capture's continuity independently.
 the writer finish the session in the background. Wait for the finalization
 message before moving the folder, starting a new session or opening replay.
 
+On a connected board, leaving replay resumes previously active background
+polling. Closing the window or reconnecting cancels any pending restarts.
+Start a new measurement explicitly when you are ready.
+
 ### Repeat a measurement
 
 Check **Settings → Enable Series** to enable **Repeats** in Scope, MCA and Current.

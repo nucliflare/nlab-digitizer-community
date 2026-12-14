@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   setting from both native and older session configurations.
 - Closing immediately after starting MCA, PSU or external device polling
   now delivers the stop request even while the worker is starting.
+- Closing or reconnecting immediately after leaving session replay cancels
+  pending background polling restarts before devices are closed.
 
 ## [0.9.14] — 2026-12-14
 

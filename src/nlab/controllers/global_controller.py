@@ -460,6 +460,10 @@ class GlobalController(QWidget):
 
     def request_polling_stop(self) -> None:
         """Signal both global workers without waiting for either one."""
+        # Replay may have queued a restart for the next GUI turn, after
+        # shutdown has already joined both workers and closed the devices.
+        self._replay_resume_temperature_correction = False
+        self._replay_resume_diagnostics = False
         self._request_temperature_correction_stop()
         self._request_diagnostics_stop()
 

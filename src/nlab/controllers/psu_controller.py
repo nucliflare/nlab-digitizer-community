@@ -73,6 +73,9 @@ class PSUController(QWidget):
         self._replay_hardware_interlocked = False
         self._session_replay_active = False
         self._replay_resume_monitoring = False
+        self._resume_timer = QTimer(self)
+        self._resume_timer.setSingleShot(True)
+        self._resume_timer.timeout.connect(self._on_start_monitor)
         self._latest_readback: PSUReadback | None = None
         self._probe_temperature_available = False
         self._hv_compens_mode_index = 0
@@ -340,7 +343,9 @@ class PSUController(QWidget):
         enabled = bool(enabled)
         if enabled and not self._replay_hardware_interlocked:
             self._session_replay_active = True
-            self._replay_resume_monitoring = self._worker_thread is not None
+            self._replay_resume_monitoring = (
+                self._worker_thread is not None or self._resume_timer.isActive()
+            )
             self.stop_monitor_sync()
         self._replay_hardware_interlocked = enabled
         for widget in (
@@ -362,7 +367,7 @@ class PSUController(QWidget):
             resume = self._replay_resume_monitoring and resume_background
             self._replay_resume_monitoring = False
             if resume:
-                QTimer.singleShot(0, self._on_start_monitor)
+                self._resume_timer.start(0)
 
     # ------------------------------------------------------------------
     # Monitoring start / stop
@@ -371,6 +376,7 @@ class PSUController(QWidget):
     def _on_start_monitor(self) -> None:
         if self._replay_hardware_interlocked:
             return
+        self._resume_timer.stop()
         self._ts.clear()
         self._voltages.clear()
 
@@ -441,6 +447,7 @@ class PSUController(QWidget):
 
     def request_monitor_stop(self) -> None:
         """Ask the PSU monitor to stop without waiting for its QThread."""
+        self._resume_timer.stop()
         if self._worker_stop_requested:
             return
         self._worker_stop_requested = True

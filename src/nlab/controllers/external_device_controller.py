@@ -172,6 +172,9 @@ class ExternalDeviceController(QWidget):
         self._replay_hardware_interlocked = False
         self._session_replay_active = False
         self._replay_resume_polling = False
+        self._resume_timer = QTimer(self)
+        self._resume_timer.setSingleShot(True)
+        self._resume_timer.timeout.connect(self._on_start_monitor)
         self._row_by_name: dict[str, int] = {}
 
         self._plot_colors: dict[str, object] = {}
@@ -542,7 +545,9 @@ class ExternalDeviceController(QWidget):
         enabled = bool(enabled)
         if enabled and not self._replay_hardware_interlocked:
             self._session_replay_active = True
-            self._replay_resume_polling = self._worker_thread is not None
+            self._replay_resume_polling = (
+                self._worker_thread is not None or self._resume_timer.isActive()
+            )
             self.stop_polling_sync()
         self._replay_hardware_interlocked = enabled
         self.ui.groupSettings.setEnabled(not enabled)
@@ -553,7 +558,7 @@ class ExternalDeviceController(QWidget):
             resume = self._replay_resume_polling and resume_background
             self._replay_resume_polling = False
             if resume:
-                QTimer.singleShot(0, self._on_start_monitor)
+                self._resume_timer.start(0)
 
     def configuration_settings(self) -> dict[str, object]:
         plotted: list[str] = []
@@ -591,6 +596,7 @@ class ExternalDeviceController(QWidget):
     def start_polling(self, interval_ms: int = 1000) -> None:
         if self._replay_hardware_interlocked:
             return
+        self._resume_timer.stop()
         self._worker = ExternalDeviceWorker(self.device, interval_ms=interval_ms)
         self._worker_stop_requested = False
         self._worker_thread = create_worker_thread(
@@ -624,6 +630,7 @@ class ExternalDeviceController(QWidget):
 
     def request_polling_stop(self) -> None:
         """Ask the Modbus worker to stop without blocking the GUI thread."""
+        self._resume_timer.stop()
         if self._worker_stop_requested:
             return
         self._worker_stop_requested = True
