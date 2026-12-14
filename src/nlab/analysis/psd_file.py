@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import mmap
 from collections.abc import Iterator, Mapping
@@ -24,7 +25,11 @@ from nlab.hardware.digitizer.dma import (
     IIO_LM_FRAME_BYTES,
     IIO_LM_FRAME_RECORDS,
 )
-from nlab.utils.dma_converter import read_file_header
+from nlab.utils.dma_converter import (
+    read_capture_sidecar,
+    read_file_header,
+    require_decodable_schema,
+)
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +74,20 @@ def _hdf5_configuration(file: h5py.File) -> str:
     return str(value)
 
 
+def _check_hdf5_schema(file: h5py.File) -> None:
+    if "capture_metadata_json" in file.attrs:
+        require_decodable_schema(json.loads(file.attrs["capture_metadata_json"]))
+    for attrs in (file.attrs, file["events"].attrs):
+        if "client_record_schema" in attrs:
+            require_decodable_schema({"client_record_schema": attrs["client_record_schema"]})
+
+
+def _check_root_schema(file: Any) -> None:
+    for key in ("capture_metadata_json", "event_schema"):
+        if key in file:
+            require_decodable_schema(json.loads(str(file[key])))
+
+
 def inspect_psd_event_file(path: Path) -> PsdEventFileInfo:
     """Read only lightweight metadata needed to select the target PSD view."""
     suffix = path.suffix.lower()
@@ -97,6 +116,7 @@ def inspect_psd_event_file(path: Path) -> PsdEventFileInfo:
             unit_bytes = _EVENT_DTYPE.itemsize
             format_name = "NDMA legacy list-mode"
         elif header["version"] == IIO_LM_FILE_VERSION:
+            read_capture_sidecar(path)
             unit_bytes = IIO_LM_FRAME_BYTES
             format_name = "NDMA IIO list-mode"
         else:
@@ -114,6 +134,7 @@ def inspect_psd_event_file(path: Path) -> PsdEventFileInfo:
         with h5py.File(path, "r", swmr=True) as file:
             if "events" not in file or not isinstance(file["events"], h5py.Dataset):
                 raise ValueError("HDF5 file has no /events dataset")
+            _check_hdf5_schema(file)
             events = file["events"]
             _validate_event_fields(events.dtype.names)
             committed = (
@@ -134,6 +155,7 @@ def inspect_psd_event_file(path: Path) -> PsdEventFileInfo:
         with uproot.open(path) as file:
             if "events" not in file:
                 raise ValueError("ROOT file has no events TTree")
+            _check_root_schema(file)
             tree = file["events"]
             fields = set(tree.keys())
             _validate_event_fields(tuple(fields))
@@ -167,6 +189,7 @@ def _iter_ndma(path: Path) -> Iterator[np.ndarray]:
             dtype = _EVENT_DTYPE
             alignment = dtype.itemsize
         elif header["version"] == IIO_LM_FILE_VERSION:
+            read_capture_sidecar(path)
             dtype = _LM_EVENT_DTYPE
             alignment = IIO_LM_FRAME_BYTES
         else:
@@ -205,6 +228,7 @@ def _iter_ndma(path: Path) -> Iterator[np.ndarray]:
 
 def _iter_hdf5(path: Path) -> Iterator[np.ndarray]:
     with h5py.File(path, "r", swmr=True) as file:
+        _check_hdf5_schema(file)
         events = file["events"]
         assert isinstance(events, h5py.Dataset)
         _validate_event_fields(events.dtype.names)
@@ -235,6 +259,7 @@ def _iter_root(path: Path) -> Iterator[np.ndarray]:
     import uproot
 
     with uproot.open(path) as file:
+        _check_root_schema(file)
         tree = file["events"]
         fields = set(tree.keys())
         _validate_event_fields(tuple(fields))

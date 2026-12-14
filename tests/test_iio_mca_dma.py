@@ -940,6 +940,25 @@ class _FakeCarryOverBackend(_FakeBackend):
         return len(frames)
 
 
+def test_declared_unsupported_schema_stays_opaque_offline(tmp_path):
+    from nlab.analysis.psd_file import inspect_psd_event_file, iter_psd_event_batches
+    from nlab.utils.root_converter import convert_binary_to_root
+
+    stop = threading.Event()
+    backend = _FakeCarryOverBackend(stop, [], [_session_first_frame(1)])
+    backend.mca_producer_identity = lambda: {
+        "record_schema": "other-layout", "record_schema_source": "test",
+    }
+    src = tmp_path / "unrecognized.bin"
+    IIOMcaDmaStreamer(backend, 0).stream_events(stop, src)
+    for read in (lambda: inspect_psd_event_file(src), lambda: next(iter_psd_event_batches(src)),
+                 lambda: convert_binary_to_root(src, src.with_suffix(".root")),
+                 lambda: convert_listmode(src, src.with_suffix(".h5"))):
+        with pytest.raises(ValueError, match="other-layout"):
+            read()
+    assert src.exists() and not src.with_suffix(".h5").exists()
+
+
 def test_failed_baseline_neither_opens_file_nor_arms(monkeypatch, tmp_path):
     import nlab.hardware.digitizer.dma as dma
 

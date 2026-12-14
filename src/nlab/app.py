@@ -949,7 +949,7 @@ class MainAppWindow(QMainWindow):
             self.ui.actionShowSystemLog.setChecked(True)
 
     def _on_convert_to_hdf5(self) -> None:
-        from nlab.utils.dma_converter import convert_listmode, convert_scope, read_file_header
+        from nlab.views.root_conversion_dialog import BinaryConversionDialog
 
         src, _ = QFileDialog.getOpenFileName(
             self,
@@ -969,23 +969,19 @@ class MainAppWindow(QMainWindow):
         if not dst:
             return
 
-        try:
-            with open(src, "rb") as f:
-                header = read_file_header(f)
-
-            if header["frame_samples"] > 0:
-                n = convert_scope(Path(src), Path(dst))
-                QMessageBox.information(
-                    self, "Conversion Complete", f"Converted {n} scope frames to:\n{dst}"
-                )
-            else:
-                n = convert_listmode(Path(src), Path(dst))
-                QMessageBox.information(
-                    self, "Conversion Complete", f"Converted {n} listmode events to:\n{dst}"
-                )
-        except Exception as e:
-            logging.getLogger(__name__).exception("HDF5 conversion failed")
-            QMessageBox.critical(self, "Conversion Failed", str(e))
+        destination = Path(dst)
+        if not destination.suffix:
+            destination = destination.with_suffix(".h5")
+        dialog = BinaryConversionDialog(Path(src), destination, self, hdf5=True)
+        dialog.exec()
+        if dialog.error:
+            QMessageBox.critical(self, "HDF5 Conversion Failed", dialog.error)
+        elif (result := dialog.conversion_result) is not None:
+            QMessageBox.information(
+                self, "Conversion Complete",
+                f"Converted {result.count:,} {result.kind} to:\n{result.destination}",
+            )
+        dialog.deleteLater()
 
     def _on_convert_to_root(self) -> None:
         logging.getLogger(__name__).info("ROOT conversion requested from File menu")
