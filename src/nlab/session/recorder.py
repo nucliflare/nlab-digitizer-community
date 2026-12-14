@@ -306,6 +306,10 @@ class SessionRecorder:
         self._queue_dropped = 0
         self._integrity_reasons: set[str] = set()
         self._stream_counts: dict[str, int] = {}
+        # The writer alone owns these handles, one pair per active channel.
+        # Keeping them open also keeps the partially filled HDF5 chunks cached.
+        self._mca_datasets: dict[int, tuple[h5py.Dataset, h5py.Dataset]] = {}
+        self._scope_datasets: dict[int, tuple[h5py.Dataset, h5py.Dataset]] = {}
         self._mca_subscriptions: dict[int, tuple[McaEventBuffer, McaEventBuffer]] = {}
         self._scope_subscriptions: dict[int, tuple[ScopeFrameBuffer, ScopeFrameBuffer]] = {}
         self._timeline_sequence = 0
@@ -674,6 +678,8 @@ class SessionRecorder:
             except Exception:
                 log.exception("Failed to update the incomplete session manifest")
         finally:
+            self._mca_datasets.clear()
+            self._scope_datasets.clear()
             self._ready.set()
 
     def _write_item(
@@ -733,9 +739,8 @@ class SessionRecorder:
         channel: int,
         pending: list[tuple[int, np.ndarray]],
     ) -> None:
-        group = h5.require_group(f"mca/ch{channel}/list_mode")
-        dataset = group.get("events")
-        if dataset is None:
+        if channel not in self._mca_datasets:
+            group = h5.require_group(f"mca/ch{channel}/list_mode")
             identity = self._mca_producers.get(str(channel), {})
             # The typed publisher carries decoded events. Its layout alone
             # says nothing about the declaration on the originating board.
@@ -750,15 +755,14 @@ class SessionRecorder:
                 IIO_LM_EVENT_DTYPE,
                 chunk_size=4096,
             )
-            _one_dimensional_dataset(
+            batches = _one_dimensional_dataset(
                 group,
                 "batches",
                 _MCA_EVENT_BATCH_DTYPE,
                 chunk_size=256,
             )
-        assert isinstance(dataset, h5py.Dataset)
-        batches = group["batches"]
-        assert isinstance(batches, h5py.Dataset)
+            self._mca_datasets[channel] = dataset, batches
+        dataset, batches = self._mca_datasets[channel]
         rows = np.empty(len(pending), dtype=_MCA_EVENT_BATCH_DTYPE)
         sequence, offset = len(batches), len(dataset)
         payload = []
@@ -769,10 +773,10 @@ class SessionRecorder:
             offset += len(typed)
         _append(dataset, concatenate_events(payload))
         _append(batches, rows)
-        dataset.attrs["committed_records"] = int(dataset.shape[0])
-        batches.attrs["committed_records"] = int(batches.shape[0])
-        self._stream_counts[f"mca_ch{channel}_list_mode_events"] = int(dataset.shape[0])
-        self._stream_counts[f"mca_ch{channel}_list_mode_batches"] = int(batches.shape[0])
+        dataset.attrs.modify("committed_records", offset)
+        batches.attrs.modify("committed_records", sequence + len(rows))
+        self._stream_counts[f"mca_ch{channel}_list_mode_events"] = offset
+        self._stream_counts[f"mca_ch{channel}_list_mode_batches"] = sequence + len(rows)
 
     def _write_mca_readback(self, h5: h5py.File, item: _McaReadbackItem) -> None:
         group = h5.require_group(f"mca/ch{item.channel}/readback")
@@ -831,39 +835,31 @@ class SessionRecorder:
         channel: int,
         frames: tuple[ScopeDmaFrame, ...],
     ) -> None:
-        group = h5.require_group(f"scope/ch{channel}/dma")
-        rows = group.get("frames")
-        if rows is None:
+        if channel not in self._scope_datasets:
+            group = h5.require_group(f"scope/ch{channel}/dma")
             rows = _one_dimensional_dataset(group, "frames", _SCOPE_FRAME_DTYPE, chunk_size=128)
-            _one_dimensional_dataset(group, "samples", "<i2", chunk_size=16384)
-        assert isinstance(rows, h5py.Dataset)
-        samples = group["samples"]
-        assert isinstance(samples, h5py.Dataset)
+            samples = _one_dimensional_dataset(group, "samples", "<i2", chunk_size=16384)
+            self._scope_datasets[channel] = rows, samples
+        rows, samples = self._scope_datasets[channel]
         entries = np.empty(len(frames), dtype=_SCOPE_FRAME_DTYPE)
         sequence, offset = len(rows), len(samples)
         for i, frame in enumerate(frames):
             geometry = frame.geometry
-            row = entries[i]
-            row["sequence"] = sequence + i
-            row["host_monotonic_ns"] = frame.received_ns
-            row["host_utc_ns"] = time.time_ns()
-            row["device_timestamp"] = frame.timestamp
-            row["sample_offset"] = offset
-            row["sample_count"] = len(frame.samples)
-            row["buffer_samples"] = geometry.buffer_samples
-            row["frame_samples"] = geometry.frame_samples
-            row["waveform_samples"] = geometry.waveform_samples
-            row["sample_decimation"] = geometry.sample_decimation
-            row["sample_period_ns"] = geometry.sample_period_ns
-            row["padding_bytes"] = geometry.padding_bytes
+            # Assign the packed row at once in _SCOPE_FRAME_DTYPE field order.
+            entries[i] = (
+                sequence + i, frame.received_ns, time.time_ns(), frame.timestamp,
+                offset, len(frame.samples), geometry.buffer_samples, geometry.frame_samples,
+                geometry.waveform_samples, geometry.sample_decimation,
+                geometry.sample_period_ns, geometry.padding_bytes,
+            )
             offset += len(frame.samples)
         payload = frames[0].samples if len(frames) == 1 else np.concatenate(
             [frame.samples for frame in frames]
         )
         _append(samples, payload)
         _append(rows, entries)
-        rows.attrs["committed_records"] = int(rows.shape[0])
-        self._stream_counts[f"scope_ch{channel}_dma_frames"] = int(rows.shape[0])
+        rows.attrs.modify("committed_records", sequence + len(entries))
+        self._stream_counts[f"scope_ch{channel}_dma_frames"] = sequence + len(entries)
 
     def _write_scope_viewer(self, h5: h5py.File, item: _ScopeViewerItem) -> None:
         group = h5.require_group(f"scope/ch{item.channel}/viewer")

@@ -20,7 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   preview delivery. Live PSD, HDF5 and ROOT combine packed event batches with
   fewer copies. File layouts, queue limits and drop accounting are unchanged.
 - Session recording groups Scope waveforms and MCA list-mode batches into
-  fewer HDF5 writes while preserving replay timing and batch boundaries.
+  fewer HDF5 writes and reuses open datasets for each active channel.
+  Replay timing and batch boundaries are preserved.
   The manifest now reports dropped Scope frames and MCA records per channel
   when a session subscriber loses data.
 

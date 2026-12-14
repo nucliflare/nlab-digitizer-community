@@ -293,11 +293,11 @@ def test_session_groups_dma_writes_without_merging_replay_entries(tmp_path, monk
     mca_drains = iter([[(300, events[:2]), (701, events[2:]), (800, events[:1])]])
     monkeypatch.setattr(ScopeFrameBuffer, "drain", lambda self: (next(scope_drains, []), 0))
     monkeypatch.setattr(McaEventBuffer, "drain_timed", lambda self: (next(mca_drains, []), 0))
-    writes = []
+    writes = {}
     resize = h5py.Dataset.resize
 
     def track_resize(dataset, *args, **kwargs):
-        writes.append(dataset.name)
+        writes.setdefault(dataset.name, []).append(dataset)
         return resize(dataset, *args, **kwargs)
 
     monkeypatch.setattr(h5py.Dataset, "resize", track_resize)
@@ -314,6 +314,7 @@ def test_session_groups_dma_writes_without_merging_replay_entries(tmp_path, monk
         np.testing.assert_array_equal(rows["host_monotonic_ns"], rows["sequence"] + 1000)
         np.testing.assert_array_equal(rows["device_timestamp"], rows["sequence"])
         np.testing.assert_array_equal(rows["sample_count"], [4, 8] * 65)
+        np.testing.assert_array_equal(rows["frame_samples"], [8, 12] * 65)
         offsets = np.cumsum([0, *rows["sample_count"][:-1]])
         np.testing.assert_array_equal(rows["sample_offset"], offsets)
         expected = np.concatenate([f.samples for f in frames])
@@ -327,8 +328,10 @@ def test_session_groups_dma_writes_without_merging_replay_entries(tmp_path, monk
         np.testing.assert_array_equal(batches["event_count"], [2, 3, 1])
         for dataset in (scope["frames"], mca["events"], mca["batches"]):
             assert dataset.attrs["committed_records"] == len(dataset)
-        assert 0 < writes.count(scope["samples"].name) < len(frames)
-        assert writes.count(mca["events"].name) == 2
+        assert 0 < len(writes[scope["samples"].name]) < len(frames)
+        assert len(writes[mca["events"].name]) == 2
+        for handles in writes.values():
+            assert all(handle is handles[0] for handle in handles)
 
 
 def test_session_reports_dropped_dma_counts_by_channel(tmp_path):
