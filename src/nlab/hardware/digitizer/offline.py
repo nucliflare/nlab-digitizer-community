@@ -241,7 +241,7 @@ class _OfflineIDSBackend:
     """In-memory IDS surface used to host PSU replay widgets."""
 
     def __init__(self) -> None:
-        self._values: dict[str, object] = {"sipm_overload": 0}
+        self._values: dict[str, object] = {"sipm_overload": 0, "hv_output_enabled": False}
 
     def __getattr__(self, name: str) -> Callable[..., object]:
         if name.startswith("set_"):
