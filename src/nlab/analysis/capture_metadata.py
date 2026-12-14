@@ -13,13 +13,35 @@ import yaml
 log = logging.getLogger(__name__)
 
 
-def capture_digitizer_info(path: Path) -> dict[str, object]:
-    """Return available connection metadata without guessing absent identity fields."""
+def capture_connection(path: Path) -> Mapping[str, Any]:
+    """Resolve the measured flat channel against the saved board topology."""
     configuration = _capture_configuration(Path(path))
     connection = configuration.get("connection")
     if not isinstance(connection, Mapping):
-        return {"device endpoint": "Not embedded in source file"}
+        return {}
+    boards = connection.get("digitizers")
+    if not isinstance(boards, list) or not boards:
+        return connection
+    measurement = configuration.get("measurement")
+    topology = connection.get("channel_topology")
+    if not isinstance(measurement, Mapping) or not isinstance(topology, Mapping):
+        return connection if len(boards) == 1 else {}
+    flat = measurement.get("channel")
+    label = topology.get(str(flat), topology.get(flat))
+    if not isinstance(label, str):
+        return {}
+    board_id, sep, channel = label.partition(":CH")
+    if not sep or not channel.isdecimal():
+        return {}
+    matches = [b for b in boards if isinstance(b, Mapping) and b.get("id") == board_id]
+    if len(matches) != 1 or not matches[0].get("ip"):
+        return {}
+    return {**connection, **matches[0], "local_channel": int(channel)}
 
+
+def capture_digitizer_info(path: Path) -> dict[str, object]:
+    """Return available connection metadata without guessing absent identity fields."""
+    connection = capture_connection(path)
     result: dict[str, object] = {}
     host = connection.get("ip")
     port = connection.get("port")

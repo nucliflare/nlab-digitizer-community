@@ -8,14 +8,14 @@ semantics must also be established by a known simultaneous input pulse.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import h5py
 import numpy as np
-import yaml
 
+from nlab.analysis.capture_metadata import capture_connection
 from nlab.analysis.psd_file import inspect_psd_event_file, iter_psd_event_batches
 from nlab.hardware.digitizer.dma import IIO_LM_FILE_VERSION
 from nlab.utils.dma_converter import read_file_header
@@ -90,46 +90,14 @@ def _require_native_file(path: Path) -> int:
     return info.channel
 
 
-def _capture_device(path: Path) -> tuple[str | None, str] | None:
-    """Read the saved connection identity, never infer it from a filename."""
-    suffix = path.suffix.lower()
-    if suffix == ".bin":
-        config_path = path.with_suffix(".yaml")
-        if not config_path.is_file():
-            return None
-        content = config_path.read_text(encoding="utf-8")
-    elif suffix in {".h5", ".hdf5"}:
-        with h5py.File(path, "r", swmr=True) as capture:
-            if "configuration_yaml" not in capture:
-                return None
-            value = capture["configuration_yaml"][()]
-            content = value.decode("utf-8") if isinstance(value, bytes) else str(value)
-    elif suffix == ".root":
-        import uproot
-
-        with uproot.open(path) as capture:
-            if "configuration_yaml" not in capture:
-                return None
-            content = str(capture["configuration_yaml"])
-    else:
+def _capture_device(path: Path) -> tuple[str | None, str, int | None] | None:
+    connection = capture_connection(path)
+    backend, host, port = (connection.get(key) for key in ("backend", "ip", "port"))
+    if (backend is not None and not isinstance(backend, str)) or not isinstance(host, str):
         return None
-    try:
-        document = yaml.safe_load(content)
-    except yaml.YAMLError:
+    if not host or (port is not None and type(port) is not int):
         return None
-    if not isinstance(document, Mapping):
-        return None
-    connection = document.get("connection")
-    if not isinstance(connection, Mapping):
-        return None
-    backend, host = connection.get("backend"), connection.get("ip")
-    if (
-        (backend is not None and not isinstance(backend, str))
-        or not isinstance(host, str)
-        or not host
-    ):
-        return None
-    return backend, host
+    return backend, host, port
 
 
 def _check_cancelled(cancelled: Callable[[], bool] | None) -> None:
@@ -236,7 +204,7 @@ def validate_two_channel_timing(
             device is not None and device[0] not in (None, "iio")
         ):
             raise ValueError(f"{path.name}: an IIO capture configuration is required")
-    if device_a is not None and device_b is not None and device_a[1] != device_b[1]:
+    if device_a is not None and device_b is not None and device_a[1:] != device_b[1:]:
         raise ValueError("Files identify different digitizer endpoints; do not correlate them")
     same_device_metadata = True if device_a is not None and device_b is not None else None
     if progress is not None:

@@ -65,6 +65,27 @@ def test_split_pulse_files_reveal_delay_and_manual_offset(tmp_path: Path) -> Non
     assert corrected.peak_delay_ns == pytest.approx(0, abs=4)
 
 
+def test_timing_uses_measurement_board_and_port(tmp_path):
+    import yaml
+
+    from nlab.analysis.capture_metadata import capture_digitizer_info
+
+    paths = []
+    for channel in (0, 1):
+        path = _native_file(tmp_path / f"ch{channel}.bin", channel, np.arange(10, 500))
+        paths.append(path)
+        config = {"measurement": {"channel": 3 * channel}, "connection": {
+            "ip": "host", "port": 30431,
+            "digitizers": [{"id": "D1", "ip": "host", "port": 30431},
+                           {"id": "D2", "ip": "host", "port": 30432}],
+            "channel_topology": {"0": "D1:CH0", "3": "D2:CH1"},
+        }}
+        path.with_suffix(".yaml").write_text(yaml.safe_dump(config))
+    assert capture_digitizer_info(paths[1])["device endpoint"] == "host:30432"
+    with pytest.raises(ValueError, match="different digitizer"):
+        validate_two_channel_timing(*paths)
+
+
 def test_time_reversal_rejects_pairing(tmp_path: Path) -> None:
     path_a = _native_file(tmp_path / "ch0.bin", 0, np.array([100, 200, 150]))
     path_b = _native_file(tmp_path / "ch1.bin", 1, np.array([100, 200, 300]))
