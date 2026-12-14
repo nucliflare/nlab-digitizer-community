@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from contextlib import closing
 
 from nlab.hardware.digitizer import Digitizer
 
@@ -32,49 +33,51 @@ def main() -> None:
 
     print(f"Connecting to {args.host}:{args.port} …")
     uri = f"ip:{args.host}:{args.port}"
-    ch0 = Digitizer.from_iio(channel=0, uri=uri, with_ids=False)
-    ch1 = Digitizer.from_iio(channel=1, uri=uri, with_ids=False)
-    print("Connected.\n")
+    with (
+        closing(Digitizer.from_iio(channel=0, uri=uri, with_ids=False)) as ch0,
+        closing(Digitizer.from_iio(channel=1, uri=uri, with_ids=False)) as ch1,
+    ):
+        print("Connected.\n")
 
-    ts_ch1: list[float] = []
-    ts_ch2: list[float] = []
-    vals_ch1: list[int] = []
-    vals_ch2: list[int] = []
+        ts_ch1: list[float] = []
+        ts_ch2: list[float] = []
+        vals_ch1: list[int] = []
+        vals_ch2: list[int] = []
 
-    t_start = time.perf_counter()
-    deadline = t_start + args.duration
-    n = 0
+        t_start = time.perf_counter()
+        deadline = t_start + args.duration
+        n = 0
 
-    try:
-        while True:
-            now = time.perf_counter()
-            if now >= deadline:
-                break
+        try:
+            while True:
+                now = time.perf_counter()
+                if now >= deadline:
+                    break
 
-            v0 = ch0.mca.filters.lp.get_iir_average()
-            t0 = time.perf_counter()
-            ts_ch1.append(t0)
-            vals_ch1.append(v0)
+                v0 = ch0.mca.filters.lp.get_iir_average()
+                t0 = time.perf_counter()
+                ts_ch1.append(t0)
+                vals_ch1.append(v0)
 
-            v1 = ch1.mca.filters.lp.get_iir_average()
-            t1 = time.perf_counter()
-            ts_ch2.append(t1)
-            vals_ch2.append(v1)
+                v1 = ch1.mca.filters.lp.get_iir_average()
+                t1 = time.perf_counter()
+                ts_ch2.append(t1)
+                vals_ch2.append(v1)
 
-            n += 1
-            elapsed = t1 - t_start
-            print(
-                f"  [{elapsed:7.2f}s / {args.duration:.0f}s]  n={n}  Ch0={v0}  Ch1={v1}",
-                end="\r",
-            )
+                n += 1
+                elapsed = t1 - t_start
+                print(
+                    f"  [{elapsed:7.2f}s / {args.duration:.0f}s]  n={n}  Ch0={v0}  Ch1={v1}",
+                    end="\r",
+                )
 
-    except KeyboardInterrupt:
-        print("\nInterrupted by user.")
+        except KeyboardInterrupt:
+            print("\nInterrupted by user.")
+        wall = time.perf_counter() - t_start
 
     print()
 
     # ── Statistics ──────────────────────────────────────────────────
-    wall = time.perf_counter() - t_start
     print(f"\n{'═' * 56}")
     print(f"  Measurement complete — {wall:.2f} s wall time")
     print(f"{'═' * 56}")
@@ -104,8 +107,6 @@ def main() -> None:
 
     print(f"{'═' * 56}")
 
-    ch0.close()
-    ch1.close()
     print("Disconnected.")
 
 
