@@ -357,7 +357,8 @@ def test_gui_stop_detaches_subscribers_without_waiting_for_hashes(tmp_path, monk
 
     def blocked_hash(path):
         hashing.set()
-        release.wait(2)
+        if not release.wait(10):
+            raise AssertionError("session stop waited for hashing on the GUI thread")
         return hash_file(path)
 
     monkeypatch.setattr(recorder, "_sha256", blocked_hash)
@@ -375,7 +376,10 @@ def test_gui_stop_detaches_subscribers_without_waiting_for_hashes(tmp_path, monk
     app._on_stop_session_recording = lambda: MainAppWindow._on_stop_session_recording(app)
     try:
         app._on_stop_session_recording()
-        qtbot.waitUntil(hashing.is_set)
+        # Synchronize only with the writer here. Pumping the global Qt queue
+        # can run unrelated deferred widget destruction before this assertion.
+        assert hashing.wait(5)
+        assert not rec.finished
         assert not rec.is_recording
         assert window.session_finalizing
         mca.set_session_capture_enabled.assert_called_once_with(False)
@@ -386,6 +390,7 @@ def test_gui_stop_detaches_subscribers_without_waiting_for_hashes(tmp_path, monk
     finally:
         release.set()
         rec._thread.join(5)
+    assert rec.finished
     qtbot.waitUntil(lambda: not window.session_finalizing)
     app.ui.actionStartSessionRecording.setEnabled.assert_called_with(True)
     assert SessionReplay(path).integrity == "verified"
