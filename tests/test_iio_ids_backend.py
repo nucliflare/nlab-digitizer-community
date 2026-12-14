@@ -378,7 +378,7 @@ def test_reconnect_keeps_off_on_the_surviving_handle(monkeypatch, failure):
 
     from nlab.hardware.digitizer.digitizer import Digitizer
     from nlab.utils.settings_io import apply_psu_hardware
-    from tests.test_main_window_controller import _bare_controller
+    from tests._controller_harness import _bare_controller
 
     dac = _FailingAttr("2500")
 

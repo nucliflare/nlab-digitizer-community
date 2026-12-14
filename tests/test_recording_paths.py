@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -12,13 +11,7 @@ from nlab import settings_keys
 from nlab.utils import recording_paths
 from nlab.utils.recording_paths import available_path, measurement_folder, unique_recording_path
 
-
-@pytest.fixture(autouse=True)
-def isolated_qsettings(tmp_path: Path) -> Iterator[None]:
-    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
-    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "ini"))
-    yield
-    QSettings.setDefaultFormat(QSettings.Format.NativeFormat)
+pytestmark = pytest.mark.usefixtures("isolated_qsettings")
 
 
 @pytest.fixture

@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from functools import partial
-from pathlib import Path
 from typing import cast
 
 import pytest
-from PySide6.QtCore import QRect, QSettings
+from PySide6.QtCore import QRect
 from PySide6.QtGui import QScreen
 from PySide6.QtWidgets import QBoxLayout, QScrollArea, QWidget
 from pytestqt.qtbot import QtBot
@@ -333,14 +332,6 @@ def test_mca_wide_layout_height_does_not_grow_with_the_control_column(qtbot: QtB
     # The column alone is taller than a 1080p work area once window chrome is added.
     assert ui.controlPanel.minimumSizeHint().height() > view.minimumSizeHint().height()
     assert view.minimumSizeHint().height() <= 560
-
-
-@pytest.fixture
-def isolated_qsettings(tmp_path: Path) -> Iterator[None]:
-    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
-    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "ini"))
-    yield
-    QSettings.setDefaultFormat(QSettings.Format.NativeFormat)
 
 
 @pytest.mark.parametrize(

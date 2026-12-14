@@ -9,7 +9,7 @@ internal refactoring cannot break them by renaming private attributes.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from nlab.hardware.digitizer.backends.base import DigitizerBackend, IDSBackend
 from nlab.hardware.digitizer.digitizer import Digitizer
@@ -78,3 +78,20 @@ def signal_log(signal: Any) -> list[tuple[Any, ...]]:
     received: list[tuple[Any, ...]] = []
     signal.connect(lambda *args: received.append(args))
     return received
+
+
+if TYPE_CHECKING:
+    from nlab.controllers.main_window_controller import MainWindowController
+
+
+def _bare_controller() -> MainWindowController:
+    from nlab.controllers.main_window_controller import MainWindowController
+    from nlab.controllers.session_replay_coordinator import SessionReplayCoordinator
+
+    controller = object.__new__(MainWindowController)
+    controller._host = "board.local"
+    controller._port = 30431
+    controller._scope_controllers = []
+    controller._current_monitor_controllers = []
+    controller._session_replayer = SessionReplayCoordinator(controller)
+    return controller

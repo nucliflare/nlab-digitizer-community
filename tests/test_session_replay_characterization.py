@@ -14,7 +14,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QSettings
 from pytestqt.qtbot import QtBot
 
 from nlab.app import MainAppWindow
@@ -32,12 +31,7 @@ _PSU_READBACK = {
 }
 
 
-@pytest.fixture(autouse=True)
-def isolated_qsettings(tmp_path: Path) -> Iterator[None]:
-    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
-    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "ini"))
-    yield
-    QSettings.setDefaultFormat(QSettings.Format.NativeFormat)
+pytestmark = pytest.mark.usefixtures("isolated_qsettings")
 
 
 def _record(path: Path) -> Path:

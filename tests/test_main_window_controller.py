@@ -11,7 +11,6 @@ from nlab.controllers import main_window_controller as main_window_module
 from nlab.controllers import session_replay_coordinator as replay_module
 from nlab.controllers.global_controller import GlobalController
 from nlab.controllers.main_window_controller import MainWindowController
-from nlab.controllers.session_replay_coordinator import SessionReplayCoordinator
 from nlab.session.replay import (
     CurrentReplaySample,
     McaReplayBatch,
@@ -20,6 +19,7 @@ from nlab.session.replay import (
     TelemetryReplayEvent,
 )
 from nlab.workers.current_monitor_worker import CurrentSample
+from tests._controller_harness import _bare_controller
 
 
 def test_startup_reports_connection_and_view_progress(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -823,16 +823,6 @@ def test_psd_file_opens_standalone_readback_workbench(
     factory.assert_called_once_with(parent=controller._window)
     assert dialog.show_workspace.call_count == 2
     dialog.open_path.assert_called_once_with(path)
-
-
-def _bare_controller() -> MainWindowController:
-    controller = object.__new__(MainWindowController)
-    controller._host = "board.local"
-    controller._port = 30431
-    controller._scope_controllers = []
-    controller._current_monitor_controllers = []
-    controller._session_replayer = SessionReplayCoordinator(controller)
-    return controller
 
 
 @pytest.mark.parametrize("change", ["order", "channel"])

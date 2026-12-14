@@ -11,7 +11,7 @@ from nlab.controllers.current_monitor_controller import CurrentMonitorController
 from nlab.controllers.external_device_controller import ExternalDeviceController
 from nlab.controllers.psu_controller import PSUController
 from nlab.controllers.scope_controller import ScopeController
-from nlab.hardware.digitizer.scope import PARAMETER_SPECS, Scope, ScopeParam, TriggerMode
+from nlab.hardware.digitizer.scope import PARAMETER_SPECS, Scope, TriggerMode
 
 
 @pytest.fixture
@@ -33,31 +33,6 @@ def scope_view(qtbot):
     qtbot.addWidget(view)
     scope.reset_mock()
     return view, scope
-
-
-@pytest.mark.parametrize(
-    "control,method,parameter,requested,displayed,raw",
-    [
-        ("spinPretrigger", "set_pretrigger_samples", ScopeParam.PRETRIGGER_SAMPLES, 409, 408, 204),
-        ("spinPretrigger", "set_pretrigger_samples", ScopeParam.PRETRIGGER_SAMPLES, 412, 416, 208),
-        ("spinPretrigger", "set_pretrigger_samples", ScopeParam.PRETRIGGER_SAMPLES, -99, 0, 0),
-        ("spinFrameSamples", "set_frame_samples", ScopeParam.FRAME_SAMPLES, 409, 408, 204),
-        ("spinFrameSamples", "set_frame_samples", ScopeParam.FRAME_SAMPLES, 99999, 16376, 8188),
-        ("spinFrameGap", "set_frame_period_cycles", ScopeParam.FRAME_PERIOD_CYCLES, 12, 16, 2),
-    ],
-)
-def test_scope_timing_snaps_in_display_units_before_one_hardware_write(
-    scope_view, control, method, parameter, requested, displayed, raw
-):
-    view, scope = scope_view
-    spinbox = getattr(view.ui, control)
-    setter = getattr(scope, method)
-    setter.side_effect = lambda value: PARAMETER_SPECS[parameter].validate(value)
-    spinbox.setValue(requested)
-    setter.assert_not_called()
-    spinbox.editingFinished.emit()
-    assert spinbox.value() == displayed
-    setter.assert_called_once_with(raw)
 
 
 def test_scope_marker_uses_same_halfway_rule_without_writing(scope_view):

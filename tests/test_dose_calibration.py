@@ -14,7 +14,6 @@ from pytestqt.qtbot import QtBot
 from nlab.analysis.dose_calibration import (
     DigitizerTemperatureSnapshot,
     DoseCalibrationCsvWriter,
-    McaDoseCalibrationSnapshot,
     PsdDoseCalibrationSnapshot,
     PsuDoseCalibrationSnapshot,
     differential_spectrum_integrals,
@@ -33,6 +32,7 @@ from nlab.views.dose_calibration_dialog import (
 from nlab.workers.mca_worker import MCAReadback
 from nlab.workers.psu_worker import PSUReadback
 from nlab.workers.temperature_correction_worker import TemperatureCorrectionReadback
+from tests._dose_harness import _mca_snapshot, _McaSource
 
 
 def test_differential_spectrum_integrals_clip_resets_and_integrate_roi() -> None:
@@ -135,14 +135,6 @@ def test_controller_snapshots_expose_cached_calibration_inputs() -> None:
     assert temperatures.ads5407_temperature_raw == pytest.approx(71.0)
 
 
-@dataclass
-class _McaSource:
-    snapshot: McaDoseCalibrationSnapshot
-
-    def dose_calibration_snapshot(self) -> McaDoseCalibrationSnapshot:
-        return self.snapshot
-
-
 @dataclass(frozen=True)
 class _PsuSource:
     def dose_calibration_snapshot(self) -> PsuDoseCalibrationSnapshot:
@@ -178,16 +170,6 @@ class _TemperatureSource:
             fpga_temperature_c=68.9,
             ads5407_temperature_raw=71.0,
         )
-
-
-def _mca_snapshot(counts: list[int]) -> McaDoseCalibrationSnapshot:
-    return McaDoseCalibrationSnapshot(
-        histogram=np.asarray(counts, dtype=np.uint32),
-        count_rate_raw=123,
-        pulse_deadtime_ms=0.125,
-        acquisition_elapsed_s=12.0,
-        roi=(1, 2),
-    )
 
 
 def test_dialog_records_committed_dose_and_selected_live_data(

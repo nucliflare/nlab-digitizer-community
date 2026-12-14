@@ -26,20 +26,17 @@ from nlab.utils.recording_paths import chosen_recording_path
 # Bound at import, before the autouse conftest fixture replaces the module's
 # getter for every test, so the QSettings read itself stays testable.
 from nlab.utils.recording_paths import timestamp_chosen_names as stored_option
-from tests.test_measurement_series import _FakeSumScope
+from tests._sum_harness import _FakeSumScope
 
 STAMP = "20261123_101500"
 
 
 @pytest.fixture(autouse=True)
-def measurement_folder(tmp_path: Path) -> Iterator[Path]:
-    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
-    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path / "ini"))
+def measurement_folder(tmp_path: Path, isolated_qsettings: None) -> Path:
     folder = tmp_path / "runs"
     folder.mkdir()
     QSettings().setValue(settings_keys.DMA_SAVE_FOLDER, str(folder))
-    yield folder
-    QSettings.setDefaultFormat(QSettings.Format.NativeFormat)
+    return folder
 
 
 @pytest.fixture(autouse=True)

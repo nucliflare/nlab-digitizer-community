@@ -22,8 +22,7 @@ from nlab.analysis.spectrum import (
     scale_spectrum,
 )
 from nlab.analysis.spectrum_io import export_spectrum_csv, load_csv_spectrum, load_spectra
-
-N42 = "http://physics.nist.gov/N42/2011/N42"
+from tests._n42_samples import _DEVIATION, N42, _single_spectrum_document
 
 
 def _document(*, boundaries: str | None = None) -> str:
@@ -300,46 +299,6 @@ def _calibrated(
     )
 
 
-def _single_spectrum_document(
-    calibration: str,
-    channel_data: str,
-    *,
-    creator: str = "Third-party writer",
-    software_version: str = "1.0",
-) -> str:
-    return f"""<?xml version="1.0" encoding="UTF-8"?>
-<RadInstrumentData xmlns="{N42}" n42DocUUID="12345678-1234-1234-1234-123456789abc">
-  <RadInstrumentDataCreatorName>{creator}</RadInstrumentDataCreatorName>
-  <RadInstrumentInformation id="Instrument-1">
-    <RadInstrumentManufacturerName>Example</RadInstrumentManufacturerName>
-    <RadInstrumentIdentifier>ABC</RadInstrumentIdentifier>
-    <RadInstrumentModelName>Model</RadInstrumentModelName>
-    <RadInstrumentClassCode>Other</RadInstrumentClassCode>
-    <RadInstrumentVersion>
-      <RadInstrumentComponentName>Software</RadInstrumentComponentName>
-      <RadInstrumentComponentVersion>{software_version}</RadInstrumentComponentVersion>
-    </RadInstrumentVersion>
-  </RadInstrumentInformation>
-  <RadDetectorInformation id="Detector-1">
-    <RadDetectorName>Gamma input</RadDetectorName>
-    <RadDetectorCategoryCode>Gamma</RadDetectorCategoryCode>
-    <RadDetectorKindCode>NaI</RadDetectorKindCode>
-  </RadDetectorInformation>
-  <EnergyCalibration id="EnergyCalibration-1">{calibration}</EnergyCalibration>
-  <RadMeasurement id="Measurement-1">
-    <MeasurementClassCode>Foreground</MeasurementClassCode>
-    <StartDateTime>2026-10-14T09:59:50Z</StartDateTime>
-    <RealTimeDuration>PT10S</RealTimeDuration>
-    <Spectrum id="Spectrum-1" energyCalibrationReference="EnergyCalibration-1"
-        radDetectorInformationReference="Detector-1">
-      <LiveTimeDuration>PT10S</LiveTimeDuration>
-      <ChannelData>{channel_data}</ChannelData>
-    </Spectrum>
-  </RadMeasurement>
-</RadInstrumentData>
-"""
-
-
 def _load_document(tmp_path: Path, name: str, text: str) -> Spectrum:
     path = tmp_path / name
     path.write_text(text, encoding="utf-8")
@@ -602,13 +561,6 @@ def test_n42_export_marks_its_channel_convention_and_reexports_exactly(tmp_path:
     # Another N42.42 reader sees channel k span E(k)..E(k+1).
     edges = np.polynomial.polynomial.polyval(np.arange(33.0), values)
     np.testing.assert_allclose((edges[:-1] + edges[1:]) / 2.0, source.energy_kev, atol=1e-9)
-
-
-_DEVIATION = (
-    "<CoefficientValues>0 2 0</CoefficientValues>"
-    "<EnergyValues>0 100 1000</EnergyValues>"
-    "<EnergyDeviationValues>{deviation}</EnergyDeviationValues>"
-)
 
 
 def test_n42_energy_corrections_keep_the_channel_axis_with_a_reason(tmp_path: Path) -> None:

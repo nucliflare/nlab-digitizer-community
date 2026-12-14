@@ -762,20 +762,26 @@ def _faulty(version, fault):
     elif version == 123 and fault == "backward step":
         struct.pack_into("<Q", raw, words[0], struct.unpack_from("<Q", raw, words[1])[0] - 7)
     else:
-        pytest.skip(f"{fault} does not apply to IP{version}")
+        raise AssertionError(f"unhandled fault {fault} for IP{version}")
     return bytes(raw)
 
 
 _FAULTS = [
     "length", "magic", "other ABI", "window", "invalid window", "gap", "count 0",
     "count over capacity", "partial without STOP", "partial with STOP", "padding",
-    "sum over full scale", "sum at full scale", "header timestamp", "zero step",
-    "off-grid step", "backward step", "odd tail upper half",
+    "sum over full scale", "sum at full scale",
 ]
+_LAYOUT_FAULTS = {
+    123: ["header timestamp", "zero step", "off-grid step", "backward step"],
+    124: [],
+    125: ["odd tail upper half"],
+}
 
 
-@pytest.mark.parametrize("version", [123, 124, 125])
-@pytest.mark.parametrize("fault", _FAULTS)
+@pytest.mark.parametrize(
+    "version,fault",
+    [(version, fault) for version, extra in _LAYOUT_FAULTS.items() for fault in _FAULTS + extra],
+)
 def test_batch_decoder_reports_the_first_bad_packet_like_one_by_one(version, fault):
     raws = _valid_batch(version)
     raws[2] = _faulty(version, fault)

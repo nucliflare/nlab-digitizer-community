@@ -46,7 +46,9 @@ def test_iio_event_bytes_match_zero_crossing_hls_output_layout() -> None:
     raw = bytes.fromhex("82 fd 00 c0 34 12 78 56 08 07 06 05 04 03 02 01")
     events = np.frombuffer(raw, dtype=_LM_EVENT_DTYPE)
 
+    assert _LM_EVENT_DTYPE == _BACKEND_LM_EVENT_DTYPE
     assert _LM_EVENT_DTYPE.itemsize == 16
+    assert _LM_EVENT_DTYPE.fields is not None
     assert {name: field[1] for name, field in _LM_EVENT_DTYPE.fields.items()} == {
         "marker": 0,
         "zc_offset": 1,
@@ -156,21 +158,6 @@ class _FakeCloseErrorBackend(_FakeBackend):
     ) -> int:
         super().close_mca_dma_capture(on_frame)
         raise RuntimeError("synthetic close failure")
-
-
-def test_iio_event_dtype_matches_supplied_hls_output_layout() -> None:
-    assert _LM_EVENT_DTYPE == _BACKEND_LM_EVENT_DTYPE
-    assert _LM_EVENT_DTYPE.itemsize == 16
-    fields = _LM_EVENT_DTYPE.fields
-    assert fields is not None
-    assert {name: info[1] for name, info in fields.items()} == {
-        "marker": 0,
-        "zc_offset": 1,
-        "zc_estimation": 2,
-        "charge_energy": 4,
-        "trapezoid_energy": 6,
-        "timestamp": 8,
-    }
 
 
 def test_mca_dma_client_stream_context_disables_socket_timeout() -> None:

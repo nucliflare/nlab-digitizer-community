@@ -7,7 +7,6 @@ modelled here with fake and loopback peers; it is not a hardware result.
 from __future__ import annotations
 
 import errno
-import io
 import socket
 import threading
 from types import SimpleNamespace
@@ -26,6 +25,7 @@ from nlab.hardware.digitizer.backends.iio_backend import (
     IIODigitizerBackend,
 )
 from nlab.hardware.digitizer.iiod_stream import IiodListModeStream
+from tests._iiod_peer import _FakeSocket, _patch_connection
 
 _FRAME = 16384
 _MASK = b"00000001\r\n"
@@ -39,47 +39,12 @@ def _chunk(payload: bytes, *, first: bool) -> bytes:
     return f"{len(payload)}\r\n".encode() + (_MASK if first else b"") + payload
 
 
-class _FakeSocket:
-    def __init__(self, responses: bytes) -> None:
-        self.input = io.BytesIO(responses)
-        self.sent: list[bytes] = []
-        self.options: list[tuple[int, int, int]] = []
-        self.timeouts: list[float | None] = []
-        self.shutdown_calls: list[int] = []
-        self.closed = False
-
-    def setsockopt(self, level: int, option: int, value: int) -> None:
-        self.options.append((level, option, value))
-
-    def settimeout(self, value: float | None) -> None:
-        self.timeouts.append(value)
-
-    def makefile(self, mode: str) -> io.BytesIO:
-        assert mode == "rb"
-        return self.input
-
-    def sendall(self, data: bytes) -> None:
-        self.sent.append(data)
-
-    def shutdown(self, how: int) -> None:
-        self.shutdown_calls.append(how)
-
-    def close(self) -> None:
-        self.closed = True
-
-
 def _fake_stream(
     monkeypatch: pytest.MonkeyPatch, replies: bytes, *, batch_frames: int = 2,
 ) -> tuple[IiodListModeStream, _FakeSocket, list[tuple[tuple[str, int], float | None]]]:
     # VERSION, SET BUFFERS_COUNT and OPEN; the list-mode stream sends no TIMEOUT.
     fake = _FakeSocket(b"0.25.0\r\n0\r\n0\r\n" + replies)
-    calls: list[tuple[tuple[str, int], float | None]] = []
-
-    def connect(address: tuple[str, int], timeout: float | None = None) -> _FakeSocket:
-        calls.append((address, timeout))
-        return fake
-
-    monkeypatch.setattr(socket, "create_connection", connect)
+    calls = _patch_connection(monkeypatch, fake)
     stream = IiodListModeStream(
         "ip:192.168.10.128:30431", "iio:device18", _LM_KERNEL_BUFFER_COUNT, batch_frames,
     )

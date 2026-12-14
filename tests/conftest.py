@@ -6,6 +6,7 @@ import faulthandler
 import gc
 import sys
 from collections.abc import Generator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -131,3 +132,20 @@ def _report_qt_threads() -> None:
                 f"loaded={getattr(widget, '_index', None) is not None}\n"
             )
     out.flush()
+
+
+@pytest.fixture
+def isolated_qsettings(tmp_path: Path) -> Generator[None, None, None]:
+    """Isolate persisted GUI state for tests that exercise real QSettings."""
+    from PySide6.QtCore import QSettings
+
+    previous = QSettings.defaultFormat()
+    ini, user = QSettings.Format.IniFormat, QSettings.Scope.UserScope
+    original = Path(QSettings(ini, user, "nlab-tests", "probe").fileName()).parent.parent
+    QSettings.setDefaultFormat(ini)
+    QSettings.setPath(ini, user, str(tmp_path / "ini"))
+    try:
+        yield
+    finally:
+        QSettings.setPath(ini, user, str(original))
+        QSettings.setDefaultFormat(previous)
