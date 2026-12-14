@@ -86,6 +86,20 @@ def test_spectrum_is_immutable_and_arithmetic_propagates_variance() -> None:
         corrected.counts[0] = 1
 
 
+def test_background_rates_are_not_scaled_twice() -> None:
+    raw = _spectrum("sample", [100])
+    sample = normalize_spectrum(raw, "elapsed")
+    back = normalize_spectrum(_spectrum("background", [10], elapsed=5), "elapsed")
+    corrected = subtract_background(sample, back)
+    np.testing.assert_allclose(corrected.counts, [8])
+    np.testing.assert_allclose(corrected.variances, [1.4])
+    assert not spectra_compatible(raw, back)
+    with pytest.raises(ValueError):
+        combine_spectra(raw, back, operation="add")
+    with pytest.raises(ValueError):
+        normalize_spectrum(sample, "elapsed")
+
+
 def test_scale_normalize_combine_rebin_and_crop() -> None:
     spectrum = _spectrum("source", [1, 2, 3, 4])
 
