@@ -417,23 +417,21 @@ def test_iio_startup_explicitly_requests_ids(monkeypatch: pytest.MonkeyPatch) ->
     )
 
 
-def test_startup_builds_one_psu_controller_and_dock_per_channel(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _channel_device(*, hv=None, dma=None):
+    return SimpleNamespace(
+        scope=object(),
+        scope_dma=None,
+        mca=object(),
+        mca_dma=dma,
+        hv=hv,
+        capabilities=SimpleNamespace(mca=dma is not None, mca_dma=dma is not None),
+        mca_available=lambda: dma is not None,
+    )
+
+
+def _dock_workspace(*devices, mca_index=7, psu_index=8):
     controller = _bare_controller()
-    supplies = [object(), object()]
-    controller._devices = [
-        SimpleNamespace(
-            scope=object(),
-            scope_dma=None,
-            mca=object(),
-            mca_dma=None,
-            hv=supply,
-            capabilities=SimpleNamespace(mca=False, mca_dma=False),
-            mca_available=lambda: False,
-        )
-        for supply in supplies
-    ]
+    controller._devices = list(devices)
     controller._scope_controllers = []
     controller._mca_controllers = []
     controller._psd_controllers = []
@@ -450,7 +448,7 @@ def test_startup_builds_one_psu_controller_and_dock_per_channel(
     tab_psd = SimpleNamespace(setToolTip=Mock())
     tab_psu = SimpleNamespace(setToolTip=Mock())
     main_tabs = SimpleNamespace(
-        indexOf=Mock(side_effect=lambda tab: 7 if tab is tab_mca else 8),
+        indexOf=Mock(side_effect=lambda tab: mca_index if tab is tab_mca else psu_index),
         setTabEnabled=Mock(),
     )
     controller._window = SimpleNamespace(
@@ -468,18 +466,22 @@ def test_startup_builds_one_psu_controller_and_dock_per_channel(
         )
     )
 
+    controller._make_dock = Mock(side_effect=lambda *args: SimpleNamespace())
+    controller._populate_dock_host = Mock()
+    return controller
+
+
+def test_startup_builds_one_psu_controller_and_dock_per_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    supplies = [object(), object()]
+    controller = _dock_workspace(*(_channel_device(hv=hv) for hv in supplies))
+    main_tabs = controller._window.ui.mainTabs
+    tab_psu = controller._window.ui.tabPSU
     scope_factory = Mock(side_effect=lambda *args, **kwargs: SimpleNamespace())
     psu_factory = Mock(side_effect=lambda hv: SimpleNamespace(hv=hv))
     monkeypatch.setattr(main_window_module, "ScopeController", scope_factory)
     monkeypatch.setattr(main_window_module, "PSUController", psu_factory)
-
-    made_docks: list[tuple[str, str, object]] = []
-    controller._make_dock = Mock(
-        side_effect=lambda name, title, widget: (
-            made_docks.append((name, title, widget)) or SimpleNamespace()
-        )
-    )
-    controller._populate_dock_host = Mock()
 
     controller._build_channel_docks()
 
@@ -489,6 +491,7 @@ def test_startup_builds_one_psu_controller_and_dock_per_channel(
         0: controller._psu_controllers[0],
         1: controller._psu_controllers[1],
     }
+    made_docks = [invocation.args for invocation in controller._make_dock.call_args_list]
     assert [name for name, _, _ in made_docks if name.startswith("psu_")] == [
         "psu_ch0",
         "psu_ch1",
@@ -501,57 +504,14 @@ def test_startup_builds_one_psu_controller_and_dock_per_channel(
 def test_startup_disables_psu_tab_when_backend_is_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    controller = _bare_controller()
-    controller._devices = [
-        SimpleNamespace(
-            scope=object(),
-            scope_dma=None,
-            mca=object(),
-            mca_dma=None,
-            hv=None,
-            capabilities=SimpleNamespace(mca=False, mca_dma=False),
-            mca_available=lambda: False,
-        )
-    ]
-    controller._scope_controllers = []
-    controller._mca_controllers = []
-    controller._psd_controllers = []
-    controller._psd_controller_by_device = {}
-    controller._psu_controllers = []
-    controller._scope_dock_host = object()
-    controller._current_dock_host = object()
-    controller._mca_dock_host = object()
-    controller._psd_dock_host = object()
-    controller._psu_dock_host = object()
-    tab_current = SimpleNamespace(setToolTip=Mock())
-    tab_mca = SimpleNamespace(setToolTip=Mock())
-    tab_psd = SimpleNamespace(setToolTip=Mock())
-    tab_psu = SimpleNamespace(setToolTip=Mock())
-    main_tabs = SimpleNamespace(
-        indexOf=Mock(side_effect=lambda tab: 7 if tab is tab_mca else 8),
-        setTabEnabled=Mock(),
-    )
-    controller._window = SimpleNamespace(
-        ui=SimpleNamespace(
-            layoutTabScope=SimpleNamespace(addWidget=Mock()),
-            layoutTabCurrent=SimpleNamespace(addWidget=Mock()),
-            layoutTabMCA=SimpleNamespace(addWidget=Mock()),
-            layoutTabPSD=SimpleNamespace(addWidget=Mock()),
-            layoutTabPSU=SimpleNamespace(addWidget=Mock()),
-            mainTabs=main_tabs,
-            tabCurrent=tab_current,
-            tabMCA=tab_mca,
-            tabPSD=tab_psd,
-            tabPSU=tab_psu,
-        )
-    )
+    controller = _dock_workspace(_channel_device())
+    main_tabs = controller._window.ui.mainTabs
+    tab_psu = controller._window.ui.tabPSU
     monkeypatch.setattr(
         main_window_module,
         "ScopeController",
         Mock(return_value=SimpleNamespace()),
     )
-    controller._make_dock = Mock(return_value=SimpleNamespace())
-    controller._populate_dock_host = Mock()
 
     controller._build_channel_docks()
 
@@ -564,59 +524,12 @@ def test_startup_disables_psu_tab_when_backend_is_missing(
 def test_startup_builds_mca_features_only_for_capable_channels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    controller = _bare_controller()
     dma = object()
-    controller._devices = [
-        SimpleNamespace(
-            scope=object(),
-            scope_dma=None,
-            mca=object(),
-            mca_dma=dma,
-            hv=None,
-            capabilities=SimpleNamespace(mca=True, mca_dma=True),
-            mca_available=lambda: True,
-        ),
-        SimpleNamespace(
-            scope=object(),
-            scope_dma=None,
-            mca=object(),
-            mca_dma=None,
-            hv=None,
-            capabilities=SimpleNamespace(mca=False, mca_dma=False),
-            mca_available=lambda: False,
-        ),
-    ]
-    controller._scope_controllers = []
-    controller._mca_controllers = []
-    controller._psd_controllers = []
-    controller._psd_controller_by_device = {}
-    controller._psu_controllers = []
-    controller._scope_dock_host = object()
-    controller._current_dock_host = object()
-    controller._mca_dock_host = object()
-    controller._psd_dock_host = object()
-    controller._psu_dock_host = object()
-
-    tab_current = SimpleNamespace(setToolTip=Mock())
-    tab_mca = SimpleNamespace(setToolTip=Mock())
-    tab_psd = SimpleNamespace(setToolTip=Mock())
-    tab_psu = SimpleNamespace(setToolTip=Mock())
-    main_tabs = SimpleNamespace(indexOf=Mock(return_value=1), setTabEnabled=Mock())
-    controller._window = SimpleNamespace(
-        ui=SimpleNamespace(
-            layoutTabScope=SimpleNamespace(addWidget=Mock()),
-            layoutTabCurrent=SimpleNamespace(addWidget=Mock()),
-            layoutTabMCA=SimpleNamespace(addWidget=Mock()),
-            layoutTabPSD=SimpleNamespace(addWidget=Mock()),
-            layoutTabPSU=SimpleNamespace(addWidget=Mock()),
-            mainTabs=main_tabs,
-            tabCurrent=tab_current,
-            tabMCA=tab_mca,
-            tabPSD=tab_psd,
-            tabPSU=tab_psu,
-        )
+    controller = _dock_workspace(
+        _channel_device(dma=dma), _channel_device(), mca_index=1, psu_index=1,
     )
-
+    main_tabs = controller._window.ui.mainTabs
+    tab_mca = controller._window.ui.tabMCA
     scopes = [object(), object()]
     psd = object()
     mca = object()
@@ -628,8 +541,6 @@ def test_startup_builds_mca_features_only_for_capable_channels(
     monkeypatch.setattr(main_window_module, "CurrentMonitorController", current_factory)
     monkeypatch.setattr(main_window_module, "PSDController", psd_factory)
     monkeypatch.setattr(main_window_module, "MCAController", mca_factory)
-    controller._make_dock = Mock(return_value=SimpleNamespace())
-    controller._populate_dock_host = Mock()
 
     controller._build_channel_docks()
 

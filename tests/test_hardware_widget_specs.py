@@ -30,6 +30,7 @@ from nlab.hardware.digitizer.scope import (
 from nlab.ui.ui_mca_view import Ui_MCAView
 from nlab.ui.ui_psd_view import Ui_PSDView
 from nlab.ui.ui_scope_view import Ui_ScopeView
+from tests._controller_harness import scope_model
 
 
 def _assert_all_spinboxes_and_combos_have_tooltips(widget: QWidget) -> None:
@@ -95,52 +96,44 @@ def test_scope_widgets_are_driven_from_hardware_specs(qapp: QApplication) -> Non
 
 
 def _scope_model_for_controller() -> MagicMock:
-    scope = MagicMock(spec=Scope)
-    scope.specs = PARAMETER_SPECS
+    scope = scope_model()
     scope.supported_trigger_modes.return_value = tuple(TriggerMode(i) for i in range(5))
-    scope.get_trigger_level.return_value = 0
-    scope.get_dac_value.return_value = 512
-    scope.get_pretrigger_samples.return_value = 32
-    scope.get_frame_samples.return_value = 1024
-    scope.get_frame_period_cycles.return_value = 0
-    scope.get_trigger_mode.return_value = TriggerMode.ANY_BELOW
-    scope.frame_period_cycles_supported.return_value = True
-    scope.dma_active.return_value = False
-    scope.get_enable.return_value = False
     scope.get_ip_version.return_value = 122
     scope.get_viewer_frame_samples_limit.return_value = 2328
     return scope
 
 
-def test_current_dma_start_configures_v122_periodic_scope(qtbot: QtBot) -> None:
+def _dma_controller(qtbot: QtBot, *, ip_version: int = 122):
     scope = _scope_model_for_controller()
+    scope.get_ip_version.return_value = ip_version
     accumulator = ScopeCurrentAccumulator()
     streamer = object.__new__(IIOScopeDmaStreamer)
-    streamer.capture_geometry = MagicMock(  # type: ignore[method-assign]
-        return_value=ScopeDmaGeometry(
-            frame_samples=8188,
-            buffer_samples=2052,
-            frame_bytes=4104,
-            waveform_samples=2046,
-            sample_decimation=4,
-            padding_bytes=4,
-        )
+    geometry = ScopeDmaGeometry.legacy(1024) if ip_version == 121 else ScopeDmaGeometry(
+        frame_samples=8188,
+        buffer_samples=2052,
+        frame_bytes=4104,
+        waveform_samples=2046,
+        sample_decimation=4,
+        padding_bytes=4,
     )
+    streamer.capture_geometry = MagicMock(return_value=geometry)
     controller = ScopeController(
-        scope,
-        scope_dma=streamer,
-        channel=0,
-        current_accumulator=accumulator,
+        scope, scope_dma=streamer, channel=0, current_accumulator=accumulator,
     )
     qtbot.addWidget(controller)
-    controller.ui.spinTriggerLevel.setValue(23_622)
-    controller.ui.spinDacValue.setValue(272)
-    scope.reset_mock()
 
     def mark_started() -> None:
         controller._dma_worker = MagicMock()
 
-    controller._on_start = MagicMock(side_effect=mark_started)  # type: ignore[method-assign]
+    controller._on_start = MagicMock(side_effect=mark_started)
+    return controller, scope, accumulator
+
+
+def test_current_dma_start_configures_v122_periodic_scope(qtbot: QtBot) -> None:
+    controller, scope, accumulator = _dma_controller(qtbot)
+    controller.ui.spinTriggerLevel.setValue(23_622)
+    controller.ui.spinDacValue.setValue(272)
+    scope.reset_mock()
 
     controller.start_current_dma_monitor()
 
@@ -160,26 +153,8 @@ def test_current_dma_start_configures_v122_periodic_scope(qtbot: QtBot) -> None:
 
 
 def test_current_dma_start_preserves_visible_geometry_before_ip122(qtbot: QtBot) -> None:
-    scope = _scope_model_for_controller()
-    scope.get_ip_version.return_value = 121
-    accumulator = ScopeCurrentAccumulator()
-    streamer = object.__new__(IIOScopeDmaStreamer)
-    streamer.capture_geometry = MagicMock(  # type: ignore[method-assign]
-        return_value=ScopeDmaGeometry.legacy(1024)
-    )
-    controller = ScopeController(
-        scope,
-        scope_dma=streamer,
-        channel=0,
-        current_accumulator=accumulator,
-    )
-    qtbot.addWidget(controller)
+    controller, scope, accumulator = _dma_controller(qtbot, ip_version=121)
     scope.reset_mock()
-
-    def mark_started() -> None:
-        controller._dma_worker = MagicMock()
-
-    controller._on_start = MagicMock(side_effect=mark_started)  # type: ignore[method-assign]
 
     controller.start_current_dma_monitor()
 
@@ -191,32 +166,8 @@ def test_current_dma_start_preserves_visible_geometry_before_ip122(qtbot: QtBot)
 
 
 def test_current_dma_start_applies_requested_gap(qtbot: QtBot) -> None:
-    scope = _scope_model_for_controller()
-    accumulator = ScopeCurrentAccumulator()
-    streamer = object.__new__(IIOScopeDmaStreamer)
-    streamer.capture_geometry = MagicMock(  # type: ignore[method-assign]
-        return_value=ScopeDmaGeometry(
-            frame_samples=8188,
-            buffer_samples=2052,
-            frame_bytes=4104,
-            waveform_samples=2046,
-            sample_decimation=4,
-            padding_bytes=4,
-        )
-    )
-    controller = ScopeController(
-        scope,
-        scope_dma=streamer,
-        channel=0,
-        current_accumulator=accumulator,
-    )
-    qtbot.addWidget(controller)
+    controller, scope, accumulator = _dma_controller(qtbot)
     scope.reset_mock()
-
-    def mark_started() -> None:
-        controller._dma_worker = MagicMock()
-
-    controller._on_start = MagicMock(side_effect=mark_started)  # type: ignore[method-assign]
 
     controller.start_current_dma_monitor(gap_cycles=10_453)
 

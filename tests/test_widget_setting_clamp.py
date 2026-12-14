@@ -11,22 +11,12 @@ from nlab.controllers.current_monitor_controller import CurrentMonitorController
 from nlab.controllers.external_device_controller import ExternalDeviceController
 from nlab.controllers.psu_controller import PSUController
 from nlab.controllers.scope_controller import ScopeController
-from nlab.hardware.digitizer.scope import PARAMETER_SPECS, Scope, TriggerMode
+from tests._controller_harness import scope_model
 
 
 @pytest.fixture
 def scope_view(qtbot):
-    scope = MagicMock(spec=Scope)
-    scope.specs = PARAMETER_SPECS
-    scope.get_trigger_level.return_value = 0
-    scope.get_dac_value.return_value = 512
-    scope.get_pretrigger_samples.return_value = 32
-    scope.get_frame_samples.return_value = 1024
-    scope.get_frame_period_cycles.return_value = 0
-    scope.get_trigger_mode.return_value = TriggerMode.ANY_BELOW
-    scope.frame_period_cycles_supported.return_value = True
-    scope.dma_active.return_value = False
-    scope.get_enable.return_value = False
+    scope = scope_model()
     scope.get_ip_version.return_value = 122
     scope.get_viewer_frame_samples_limit.return_value = 2328
     view = ScopeController(scope, scope_dma=None, channel=0)

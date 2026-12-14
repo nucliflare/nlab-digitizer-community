@@ -10,10 +10,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import MagicMock
 
 from nlab.hardware.digitizer.backends.base import DigitizerBackend, IDSBackend
 from nlab.hardware.digitizer.digitizer import Digitizer
 from nlab.hardware.digitizer.offline import _OfflineDigitizerBackend, _OfflineIDSBackend
+from nlab.hardware.digitizer.scope import PARAMETER_SPECS, Scope, TriggerMode
 
 
 class RecordingBackend(_OfflineDigitizerBackend):
@@ -95,3 +97,18 @@ def _bare_controller() -> MainWindowController:
     controller._current_monitor_controllers = []
     controller._session_replayer = SessionReplayCoordinator(controller)
     return controller
+
+
+def scope_model() -> MagicMock:
+    scope = MagicMock(spec=Scope)
+    scope.specs = PARAMETER_SPECS
+    scope.get_trigger_level.return_value = 0
+    scope.get_dac_value.return_value = 512
+    scope.get_pretrigger_samples.return_value = 32
+    scope.get_frame_samples.return_value = 1024
+    scope.get_frame_period_cycles.return_value = 0
+    scope.get_trigger_mode.return_value = TriggerMode.ANY_BELOW
+    scope.frame_period_cycles_supported.return_value = True
+    scope.dma_active.return_value = False
+    scope.get_enable.return_value = False
+    return scope
