@@ -430,6 +430,8 @@ def test_remote_arm_uses_the_batched_stream_and_reports_it(
 @pytest.mark.parametrize("uri,native", [
     ("ip:192.168.10.128:30431", False),
     ("ip:board", False),
+    ("ip:[2001:db8::1]:30431", False),
+    ("ip:board_alias:30431", False),
     ("local:", True),
 ])
 def test_only_the_libiio_transport_disables_the_stream_context_timeout(

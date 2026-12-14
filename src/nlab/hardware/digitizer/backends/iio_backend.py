@@ -759,7 +759,7 @@ class IIODigitizerBackend(DigitizerBackend):
                 # on mca_dma_control_ctx with its normal network timeout.
                 # The batched iiod stream waits without a socket timeout
                 # and survives server timeouts, so it changes no context.
-                if not IiodListModeStream.supports_uri(uri):
+                if uri.startswith("local:"):
                     _disable_mca_dma_client_timeout(mca_dma_ctx)
                 log.debug(
                     "IIO backend ch%d: MCA DMA external-trigger wait "
