@@ -183,6 +183,20 @@ def test_or_counts_all_qualified_singles_and_xor_counts_only_unpaired() -> None:
     assert exclusive.energy_ch1[52] == 1
 
 
+def test_coincidence_excludes_only_the_initial_list_mode_start() -> None:
+    ch0 = _events((1, 0, 0x80), (100, 160, 0))
+    ch1 = _events((1, 0, 0xC0), (103, 164, 0))
+    snap = _analyze(CoincidenceSettings(), ch0, ch1).snapshot()
+    assert (snap.pairs, snap.accepted_ch0, snap.accepted_ch1) == (1, 1, 1)
+    assert snap.energy_ch0[0] == snap.energy_ch1[0] == 0
+    assert snap.zero_timestamps == 0
+
+    # A pulse at tick 1 can also carry logic tags and zero selected energy.
+    ch0["charge_energy"][0] = 4
+    ch1["charge_energy"][0] = 8
+    assert _analyze(CoincidenceSettings(), ch0, ch1).snapshot().pairs == 2
+
+
 def test_zero_timestamp_and_input_tags_do_not_discard_real_events() -> None:
     analyzer = _analyze(
         CoincidenceSettings(),

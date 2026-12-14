@@ -146,6 +146,10 @@ Keep the YAML and JSON files with each binary recording. Use **File → Convert
 Binary to HDF5** to convert in the background. Choose a new destination. You
 can cancel the operation without publishing a partial HDF5 file.
 
+**Coincidence** excludes the initial list-mode START record from event
+selection on each channel, including during replay. The recorded data retain
+the marker. This prevents a false pair at zero delay in a shared-start run.
+
 **Session Recording** writes groups of Scope frames and MCA event batches to
 `streams.h5` in the background. Replay keeps each frame and batch with its
 original arrival time. If the session falls behind, `manifest.json` marks it

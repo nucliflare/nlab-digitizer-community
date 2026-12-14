@@ -24,6 +24,7 @@ MARKER_CFD_VALID = 1 << 1
 MARKER_PSD_ZC_VALID = 1 << 3
 MARKER_INPUT1 = 1 << 6
 MARKER_INPUT0 = 1 << 7
+LM_START_TIMESTAMP = 1
 VDPP_ZC_CALC_SCHEMA = "vdpp-zc-calc-q2.14-v1"
 
 COARSE_TICK_NS = 8
@@ -34,6 +35,19 @@ ADC_SAMPLE_Q = ZC_FRACTION_SCALE
 COARSE_TICK_Q = COARSE_TICK_NS * TIME_Q_PER_NS
 FINE_RAW_MIN = -ZC_FRACTION_SCALE
 FINE_RAW_MAX = 0
+
+
+def listmode_start_index(raw: bytes) -> int | None:
+    """Find the synthetic START in complete, packed IIO records.
+
+    PetaLinux 98ced6f, docs/mca-architecture.md and docs/user-api.md, specify
+    timestamp 1 with zero payload. Only the marker's two logic-input bits
+    may be set (docs/coincidence-frontend-contract.md, verified on HW101/SW103025).
+    """
+    words = np.frombuffer(raw, dtype="<u8").reshape(-1, 2)
+    payload = words[:, 0] & ~np.uint64(MARKER_INPUT0 | MARKER_INPUT1)
+    hits = np.flatnonzero((payload == 0) & (words[:, 1] == LM_START_TIMESTAMP))
+    return int(hits[0]) if len(hits) else None
 
 
 def listmode_bytes(events: np.ndarray) -> bytes:

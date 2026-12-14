@@ -1185,8 +1185,9 @@ Coincidence owns both selected MCA list streams and shared start on one physical
 digitizer. Both channels must be idle and eligible. An independent digitizer in
 the same application is not a synchronized coincidence partner.
 
-Energy gates and event logic select analysis events; raw DMA recording retains
-the underlying streams. Stop drains both workers before handing ownership back.
+Coincidence excludes each channel's initial synthetic START record before
+applying energy gates and event logic. Raw DMA recordings retain the full
+streams. Stop drains both workers before handing ownership back.
 Review [logic](#coincidence-logic), [timing](#coincidence-timing), and
 [matrix subtraction](#coincidence-matrix) before interpreting a pair count.
 

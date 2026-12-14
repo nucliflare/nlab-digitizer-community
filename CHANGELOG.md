@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The manifest now reports dropped Scope frames and MCA records per channel
   when a session subscriber loses data.
 
+### Fixed
+
+- Coincidence no longer counts the two initial list-mode START records as
+  a pair at zero delay. The correction applies to live data and replay.
+  Original records are preserved in all capture formats.
+
 ## [0.9.14] — 2026-12-14
 
 ### Changed

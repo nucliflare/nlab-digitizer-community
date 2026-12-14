@@ -25,12 +25,12 @@ import numpy as np
 
 from nlab.hardware.digitizer.iio_listmode import (
     IIO_LM_EVENT_DTYPE,
-    MARKER_INPUT0,
-    MARKER_INPUT1,
+    LM_START_TIMESTAMP,
     VDPP_ZC_CALC_SCHEMA,
     cfd_interpolation_samples,
     copy_listmode_events,
     listmode_bytes,
+    listmode_start_index,
 )
 from nlab.hardware.digitizer.mca_capture import McaCaptureWriter, McaDmaOutputMode
 from nlab.hardware.digitizer.scope_sums import (
@@ -139,8 +139,6 @@ _LM_EVENT_DTYPE = IIO_LM_EVENT_DTYPE
 # the producer stamps them on START too. Live on .128 (HW101/SW103025, both
 # channels, 2026-11-26) START arrived as record 0 reading 80 00 .. 00, then
 # timestamp 1, so the match ignores those two bits and nothing else.
-_LM_START_TIMESTAMP = 1
-_LM_START_IGNORED_MARKER_BITS = MARKER_INPUT0 | MARKER_INPUT1
 # Carry-over is bounded by the external 2048-record FIFO plus in-flight
 # blocks (.134 delivered two stale frames). If no START arrives within this
 # many frames the held frames are kept, not discarded, and flagged.
@@ -180,7 +178,7 @@ class ListModeStartGate:
         raw = listmode_bytes(frame)
         if self.first_record is None:
             self.first_record = raw[:IIO_LM_RECORD_BYTES]
-        index = _start_record_index(raw)
+        index = listmode_start_index(raw)
         if index is None:
             if self.timestamp_one is None:
                 stamped = _timestamp_one_index(raw)
@@ -253,19 +251,10 @@ class ListModeStartGate:
         return None
 
 
-def _start_record_index(raw: bytes) -> int | None:
-    # Each little-endian record is two words: bytes 0-7 (marker in the low
-    # byte, then the payload) and the timestamp.
-    words = np.frombuffer(raw, dtype="<u8").reshape(-1, 2)
-    payload = words[:, 0] & ~np.uint64(_LM_START_IGNORED_MARKER_BITS)
-    hits = np.flatnonzero((payload == 0) & (words[:, 1] == _LM_START_TIMESTAMP))
-    return int(hits[0]) if len(hits) else None
-
-
 def _timestamp_one_index(raw: bytes) -> int | None:
     """Index of the first record whose timestamp (bytes 8-15) is 1."""
     timestamps = np.frombuffer(raw, dtype="<u8")[1::2]
-    hits = np.flatnonzero(timestamps == 1)
+    hits = np.flatnonzero(timestamps == LM_START_TIMESTAMP)
     return int(hits[0]) if len(hits) else None
 
 

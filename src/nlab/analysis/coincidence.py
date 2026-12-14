@@ -47,11 +47,13 @@ from nlab.hardware.digitizer.iio_listmode import (
     COARSE_TICK_Q,
     FINE_RAW_MAX,
     FINE_RAW_MIN,
+    IIO_LM_EVENT_DTYPE,
     MARKER_CFD_VALID,
     MARKER_PSD_ZC_VALID,
     TIME_Q_PER_NS,
     VDPP_ZC_CALC_SCHEMA,
     cfd_correction_q,
+    listmode_start_index,
 )
 
 TICK_NS = COARSE_TICK_NS
@@ -462,6 +464,14 @@ class CoincidenceAnalyzer:
         self.psd_zc_valid += int(np.count_nonzero(psd_valid & ~zero))
 
         selected = ~zero
+        # Preserve START in the capture and timestamp checks. Pairing both
+        # channels' control records would add a false zero-delay coincidence.
+        if (
+            previous is None
+            and events.dtype == IIO_LM_EVENT_DTYPE
+            and listmode_start_index(events[:1].tobytes()) == 0
+        ):
+            selected[0] = False
         # Capture-validated application mapping. The producer calls this the
         # selected energy estimator; it is not guaranteed to be trapezoidal.
         energies = np.right_shift(events["trapezoid_energy"], DMA_ENERGY_TO_MCA_SHIFT)
