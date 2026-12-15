@@ -536,6 +536,17 @@ def test_replay_respects_mca_roi_visibility_and_native_energy_bins(tmp_path, win
     settings, _ = SessionReplay(path).coincidence_settings((0, 1))
     assert (settings.roi_ch0, settings.roi_ch1) == (gate, None)
     assert (settings.energy_bin_ch0, settings.energy_bin_ch1) == (7, 3)
+    assert not settings.filter_zero_zc_offset
+    assert settings.fit_y0
+
+
+def test_replay_restores_recorded_zero_offset_filter(tmp_path: Path) -> None:
+    path = tmp_path / "filtered.nlab-session"
+    display = {"timing_mode": "cfd", "filter_zero_zc_offset": True, "fit_y0": False}
+    SessionRecorder(path, {"application": {"coincidence": display}}).stop()
+    settings, _ = SessionReplay(path).coincidence_settings((0, 1))
+    assert settings.fine_timing and settings.filter_zero_zc_offset
+    assert not settings.fit_y0
 
 
 def test_replay_reports_each_recorded_coincidence_run_and_its_outcome(

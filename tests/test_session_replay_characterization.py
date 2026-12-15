@@ -67,6 +67,62 @@ def offline_window(qtbot: QtBot) -> Iterator[MainAppWindow]:
     window._controller.clear_session_replay()
 
 
+def test_interactive_load_cancel_and_corruption_keep_current_replay(
+    tmp_path: Path, offline_window: MainAppWindow, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from PySide6.QtCore import QTimer
+
+    from nlab.controllers.session_replay_coordinator import _SessionLoadDialog
+    from nlab.session.replay import SessionReplay
+
+    controller = offline_window._controller
+    first = _record(tmp_path / "first.nlab-session")
+    active = controller.load_session_interactive(first, offline_window)
+    assert active is not None and controller.session_replay is active
+    other = _record(tmp_path / "other.nlab-session")
+    verify = SessionReplay._verify_hashes
+    gui_thread = threading.get_ident()
+    started = threading.Event()
+    release = threading.Event()
+    heartbeats = []
+
+    def hold_verification(self, report):
+        assert threading.get_ident() != gui_thread
+        started.set()
+        assert release.wait(5)
+        verify(self, report)
+
+    def cancel():
+        if not started.is_set():
+            QTimer.singleShot(5, cancel)
+            return
+        dialog = offline_window.findChildren(_SessionLoadDialog)[-1]
+        heartbeats.append(dialog.isVisible())
+        dialog.cancel.click()
+        release.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SessionReplay, "_verify_hashes", hold_verification)
+        QTimer.singleShot(10, cancel)
+        assert controller.load_session_interactive(other, offline_window) is None
+    assert heartbeats == [True]
+    assert controller.session_replay is active
+
+    with (other / "timeline.jsonl").open("ab") as stream:
+        stream.write(b" ")
+    with pytest.raises(RuntimeError, match="integrity check failed"):
+        controller.load_session_interactive(other, offline_window)
+    assert controller.session_replay is active
+    assert controller._mca_peak_analysis_dialog is None
+    workbench = controller._ensure_mca_peak_analysis_dialog()
+    ids = controller._session_replayer._session_replay_spectrum_ids
+    assert len(ids) == 1 and ids.issubset(workbench._spectra)
+    controller.clear_session_replay()
+    assert ids.isdisjoint(workbench._spectra)
+
+
 def test_replay_drives_every_view_then_clears(
     qtbot: QtBot, tmp_path: Path, offline_window: MainAppWindow,
 ) -> None:

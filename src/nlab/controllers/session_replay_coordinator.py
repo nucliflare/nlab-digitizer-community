@@ -16,7 +16,9 @@ from time import monotonic_ns
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QObject, Qt, QTimer
+from PySide6.QtWidgets import QDialog, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
 
+from nlab.analysis.spectrum import Spectrum
 from nlab.controllers.global_controller import GlobalController
 from nlab.controllers.psu_controller import PSUController
 from nlab.session.replay import (
@@ -27,7 +29,7 @@ from nlab.session.replay import (
     SessionReplay,
     TelemetryReplayEvent,
 )
-from nlab.workers.session_replay_worker import SessionAnalysisReplayThread
+from nlab.workers.session_replay_worker import SessionAnalysisReplayThread, SessionPreparation
 
 if TYPE_CHECKING:
     from nlab.controllers.main_window_controller import MainWindowController
@@ -39,6 +41,44 @@ _REPLAY_SCOPE_FRAMES_PER_TICK = 64
 _REPLAY_TELEMETRY_EVENTS_PER_TICK = 1024
 
 
+class _SessionLoadDialog(QDialog):
+    """Poll a single progress value while Qt continues servicing the live views."""
+
+    def __init__(self, parent: QWidget, worker: SessionPreparation) -> None:
+        super().__init__(parent)
+        self.worker = worker
+        self.setWindowTitle("Replay Session")
+        self.setMinimumWidth(360)
+        layout = QVBoxLayout(self)
+        self.label = QLabel("Opening session")
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 0)
+        self.cancel = QPushButton("Cancel")
+        self.cancel.clicked.connect(self.reject)
+        for widget in (self.label, self.bar, self.cancel):
+            layout.addWidget(widget)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._poll)
+        self.timer.start(50)
+
+    def reject(self) -> None:
+        # Escape, Cancel and the window close button all wait for file closure.
+        self.worker.cancelled.set()
+        self.cancel.setEnabled(False)
+        self.label.setText("Cancelling…")
+
+    def _poll(self) -> None:
+        if not self.worker.is_alive():
+            self.timer.stop()
+            self.accept()
+        elif not self.worker.cancelled.is_set():
+            label, done, total = self.worker.progress
+            self.label.setText(label)
+            self.bar.setRange(0, 100 if total else 0)
+            if total:
+                self.bar.setValue(100 * done // total)
+
+
 class SessionReplayCoordinator(QObject):
     def __init__(self, host: MainWindowController) -> None:
         super().__init__()
@@ -46,6 +86,7 @@ class SessionReplayCoordinator(QObject):
         self._session_replay: SessionReplay | None = None
         self._session_replay_path: Path | None = None
         self._session_replay_spectrum_ids: set[str] = set()
+        self._deferred_spectra: list[Spectrum] = []
         self._session_replay_origin_ns = 0
         self._session_replay_started_ns = 0
         self._session_replay_psd_channels: set[int] = set()
@@ -106,19 +147,53 @@ class SessionReplayCoordinator(QObject):
             self._advance_session_current_replay
         )
 
-    def replay_session(self, path: Path) -> SessionReplay:
-        """Replay captured analysis inputs and monitored telemetry once."""
+    def _check_replay_allowed(self) -> None:
         if self._host.session_recording:
             raise RuntimeError("stop the active session recording before replay")
         coincidence = getattr(self._host, "_coincidence_controller", None)
         if coincidence is not None and coincidence.active:
             raise RuntimeError("stop the coincidence measurement before replay")
+
+    def load_interactive(self, path: Path, parent: QWidget) -> SessionReplay | None:
+        self._check_replay_allowed()
+        worker = SessionPreparation(path)
+        dialog = _SessionLoadDialog(parent, worker)
+        worker.start()
+        try:
+            dialog.exec()
+        finally:
+            if worker.is_alive():
+                worker.cancelled.set()
+            worker.join()
+            dialog.deleteLater()
+        if worker.cancelled.is_set():
+            return None
+        if worker.error is not None or worker.result is None:
+            raise RuntimeError(worker.error or "Session preparation failed")
+        self._check_replay_allowed()
+        return self._install(path, *worker.result, defer_workbench=True)
+
+    def take_deferred_spectra(self) -> list[Spectrum]:
+        """Hand the current interactive replay's spectra to the newly opened workbench."""
+        spectra, self._deferred_spectra = self._deferred_spectra, []
+        return spectra
+
+    def replay_session(self, path: Path) -> SessionReplay:
+        """Synchronous programmatic entry point."""
+        self._check_replay_allowed()
         replay = SessionReplay(path)
         spectra = replay.replay_mca_spectra()
         recorded_channels_reader = getattr(replay, "recorded_channels", None)
         recorded_channels = (
             recorded_channels_reader() if recorded_channels_reader is not None else []
         )
+        return self._install(path, replay, spectra, recorded_channels)
+
+    def _install(
+        self, path: Path, replay: SessionReplay,
+        spectra: list[Spectrum], recorded_channels: list[int],
+        *, defer_workbench: bool = False,
+    ) -> SessionReplay:
         if getattr(self._host, "_offline", False) and recorded_channels:
             unavailable = sorted(
                 channel for channel in recorded_channels if channel >= self._host._channels
@@ -160,11 +235,14 @@ class SessionReplayCoordinator(QObject):
                     replay,
                     legacy_telemetry_events,
                 )
-            if spectra:
-                self._host._ensure_mca_peak_analysis_dialog().add_spectra(spectra)
             self._session_replay_spectrum_ids = {
                 spectrum.spectrum_id for spectrum in spectra
             }
+            if spectra:
+                if defer_workbench and self._host._mca_peak_analysis_dialog is None:
+                    self._deferred_spectra = spectra
+                else:
+                    self._host._ensure_mca_peak_analysis_dialog().add_spectra(spectra)
             self._start_session_analysis_replay(replay)
             self._start_session_scope_replay(replay, legacy_scope_frames)
             self._start_session_current_replay(replay)
@@ -937,6 +1015,7 @@ class SessionReplayCoordinator(QObject):
         self._session_replay = None
         self._session_replay_path = None
         self._session_replay_spectrum_ids = set()
+        self._deferred_spectra = []
         self._session_replay_origin_ns = 0
         self._session_replay_started_ns = 0
         self._session_replay_psd_channels = set()

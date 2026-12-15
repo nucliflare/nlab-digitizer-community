@@ -142,6 +142,8 @@ class MainWindowController:
         self._global_controllers: list[GlobalController] = []
         self._global_controller_by_digitizer: dict[int, GlobalController] = {}
         self._coincidence_controller: CoincidenceController | None = None
+        self._coincidence_filter_zero_zc_offset = False
+        self._coincidence_fit_y0 = True
         self._coincidence_channels: tuple[int, int] | None = None
         self._coincidence_options: list[CoincidenceDigitizerOption] = []
         self._coincidence_selector: QComboBox | None = None
@@ -813,6 +815,8 @@ class MainWindowController:
             [mca_a, mca_b],
             global_controller,
             channel_labels=[self._channel_label(index) for index in pair],
+            filter_zero_zc_offset=self._coincidence_filter_zero_zc_offset,
+            fit_y0=self._coincidence_fit_y0,
         )
         self._bind_panel_status(
             controller, f"Coincidence {' + '.join(self._channel_label(index) for index in pair)}"
@@ -1141,6 +1145,11 @@ class MainWindowController:
 
         log.info("Dock layout reset to default (tabbed)")
 
+    def set_scope_signal_bounds_enabled(self, enabled: bool) -> None:
+        """Show or hide the ADC and frame outline on every Scope channel."""
+        for controller in self._scope_controllers:
+            controller.set_scope_signal_bounds_enabled(enabled)
+
     def set_scope_distribution_enabled(self, enabled: bool) -> None:
         """Show and accumulate amplitude distributions on every Scope channel."""
         for controller in self._scope_controllers:
@@ -1247,14 +1256,30 @@ class MainWindowController:
             "scope_persistence": int(scope.get("persistence", 900)),
             "scope_refresh_rate_hz": int(scope.get("refresh_rate_hz", 10)),
             "mca_refresh_rate_hz": int(cast(int, mca.get("refresh_rate_hz", 5))),
+            "coincidence_filter_zero_zc_offset": self._coincidence_filter_zero_zc_offset,
+            "coincidence_fit_y0": self._coincidence_fit_y0,
             "psu_refresh_interval_ms": int(psu.get("refresh_interval_ms", 1000)),
             "psu_plot_time_range_s": int(psu.get("plot_time_range_s", 60)),
         }
 
+    def _set_coincidence_filter(self, enabled: bool) -> None:
+        self._coincidence_filter_zero_zc_offset = enabled
+        if self._coincidence_controller is not None:
+            self._coincidence_controller.set_filter_zero_zc_offset(enabled)
+
+    def _set_coincidence_fit_y0(self, enabled: bool) -> None:
+        self._coincidence_fit_y0 = enabled
+        if self._coincidence_controller is not None:
+            self._coincidence_controller.set_fit_y0(enabled)
+
     def apply_general_configuration_settings(self, settings: object) -> None:
-        """Apply one set of display/polling values to every applicable channel."""
+        """Apply shared display, polling and coincidence settings."""
         if not isinstance(settings, dict):
             return
+        if "coincidence_filter_zero_zc_offset" in settings:
+            self._set_coincidence_filter(bool(settings["coincidence_filter_zero_zc_offset"]))
+        if "coincidence_fit_y0" in settings:
+            self._set_coincidence_fit_y0(bool(settings["coincidence_fit_y0"]))
         scope_settings = {
             "display_mode": settings.get("scope_display_mode", int(DisplayMode.RAW)),
             "persistence": settings.get("scope_persistence", 900),
@@ -1348,6 +1373,8 @@ class MainWindowController:
                 self._receive_compton_calibration_points
             )
             self._mca_peak_analysis_dialog = dialog
+            if spectra := self._session_replayer.take_deferred_spectra():
+                dialog.add_spectra(spectra)
         return self._mca_peak_analysis_dialog
 
     def show_mca_peak_analysis(self) -> None:
@@ -1444,6 +1471,9 @@ class MainWindowController:
     # ------------------------------------------------------------------
     # Session replay (implemented by SessionReplayCoordinator)
     # ------------------------------------------------------------------
+
+    def load_session_interactive(self, path: Path, parent: QWidget) -> SessionReplay | None:
+        return self._session_replayer.load_interactive(path, parent)
 
     def replay_session(self, path: Path) -> SessionReplay:
         """Replay captured analysis inputs and monitored telemetry once."""
@@ -2627,6 +2657,10 @@ class MainWindowController:
         )
         if coincidence is not None:
             coincidence_application = dict(coincidence_application)
+            coincidence_application["filter_zero_zc_offset"] = (
+                self._coincidence_filter_zero_zc_offset
+            )
+            coincidence_application["fit_y0"] = self._coincidence_fit_y0
             coincidence_application["digitizer"] = (
                 f"D{self._selected_coincidence_digitizer + 1}"
             )
@@ -2778,6 +2812,10 @@ class MainWindowController:
             application.get("coincidence") if isinstance(application, dict) else None
         )
         if isinstance(coincidence_settings, dict):
+            if "filter_zero_zc_offset" in coincidence_settings:
+                self._set_coincidence_filter(bool(coincidence_settings["filter_zero_zc_offset"]))
+            if "fit_y0" in coincidence_settings:
+                self._set_coincidence_fit_y0(bool(coincidence_settings["fit_y0"]))
             digitizer = self._saved_coincidence_digitizer(coincidence_settings)
             selector = self._coincidence_selector
             if digitizer is not None and selector is not None:

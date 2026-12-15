@@ -5,7 +5,10 @@ from __future__ import annotations
 import heapq
 import threading
 from collections.abc import Iterator
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, fields
+from importlib import import_module
+from pathlib import Path
 from time import monotonic_ns
 
 import numpy as np
@@ -18,7 +21,45 @@ from nlab.analysis.coincidence import (
     fit_coincidence_peak,
 )
 from nlab.analysis.psd import PsdAccumulator
-from nlab.session.replay import McaReplayBatch, McaReplayReadback
+from nlab.analysis.spectrum import Spectrum
+from nlab.session.replay import McaReplayBatch, McaReplayReadback, SessionReplay
+
+
+class SessionPreparation(threading.Thread):
+    """Own validation and spectrum reconstruction until all file handles close."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(name="session-preparation", daemon=False)
+        self.path = path
+        self.cancelled = threading.Event()
+        self.progress = ("Opening session", 0, 0)
+        self.result: tuple[SessionReplay, list[Spectrum], list[int]] | None = None
+        self.error: str | None = None
+
+    def _report(self, label: str, done: int, total: int) -> None:
+        if self.cancelled.is_set():
+            raise CancelledError
+        self.progress = label, done, total
+
+    def run(self) -> None:
+        try:
+            self._report("Verifying session", 0, 0)
+            replay = SessionReplay(self.path, progress=self._report)
+            self._report("Preparing spectra", 0, 0)
+            spectra = replay.replay_mca_spectra(progress=self._report)
+            if spectra:
+                # The workbench suggests peaks as soon as it receives its
+                # selection. Its first scipy.signal import can take a second.
+                self._report("Preparing peak analysis", 0, 0)
+                import_module("scipy.signal")
+            self._report("Checking recorded channels", 0, 0)
+            channels = replay.recorded_channels()
+            if not self.cancelled.is_set():
+                self.result = replay, spectra, channels
+        except CancelledError:
+            return
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
 
 
 @dataclass(frozen=True)

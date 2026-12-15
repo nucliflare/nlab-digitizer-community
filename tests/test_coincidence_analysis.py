@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -46,6 +47,62 @@ def _analyze(
     analyzer.add_batch(1, ch1)
     analyzer.finish()
     return analyzer
+
+
+@pytest.mark.parametrize("fine, sidebands", [(False, False), (False, True), (True, True)])
+def test_batched_and_matches_scalar_at_each_watermark(fine: bool, sidebands: bool) -> None:
+    settings = CoincidenceSettings(
+        fine_timing=fine, random_sidebands=sidebands, random_sideband_gap_q=3100,
+        low_q=-4 * COARSE_TICK_Q, high_q=11 * COARSE_TICK_Q,
+        channel_delay_q=17013, roi_ch1=(20, 8000), filter_zero_zc_offset=True,
+    )
+    fast = CoincidenceAnalyzer(settings)
+    reference = CoincidenceAnalyzer(settings)
+    reference._lanes = None
+    rng = np.random.default_rng(42)
+    streams = []
+    for _ in range(2):
+        data = np.zeros(150, dtype=_DTYPE)
+        data["timestamp"] = np.cumsum(rng.integers(0, 3, 150)) + 2
+        data["trapezoid_energy"] = rng.integers(0, 45000, 150)
+        data["marker"] = rng.choice([0, 2, 2, 2, 8], 150)
+        data["zc_offset"] = rng.integers(0, 256, 150)
+        data["zc_estimation"] = rng.integers(-16384, 1000, 150)
+        streams.append(data)
+
+    def compare() -> None:
+        for name, actual in vars(fast.snapshot()).items():
+            np.testing.assert_array_equal(actual, getattr(expected, name), err_msg=name)
+
+    for start in range(0, 150, 25):
+        for channel in (1, 0):
+            block = streams[channel][start : start + 25]
+            fast.add_batch(channel, block)
+            reference.add_batch(channel, block)
+            expected = reference.snapshot()
+            compare()
+    assert fast._lanes is not None
+    # Fall back mid-stream without losing pending pairs or double counting participants.
+    for analyzer in (fast, reference):
+        for channel in (0, 1):
+            block = _events((2**63 + 4, 444, 2))
+            block["zc_offset"] = 1
+            analyzer.add_batch(channel, block)
+        analyzer.finish()
+    expected = reference.snapshot()
+    compare()
+
+
+def test_dense_window_crosses_scratch_block_without_double_counting_participants():
+    # 513 x 513 pairs span three chunks, with one anchor split between chunks.
+    count = 513
+    events = np.repeat(_events((100, 160, 0)), count)
+    analyzer = _analyze(CoincidenceSettings(), events, events)
+    assert analyzer.pairs == count**2
+    assert analyzer.ambiguous == count
+    assert analyzer.accepted == [count, count]
+    assert analyzer.prompt_matrix.sum() == analyzer.delay_counts.sum() == count**2
+    assert analyzer.random_pairs == 0
 
 
 def test_and_emits_all_pairs_inside_inclusive_gate() -> None:
@@ -285,6 +342,44 @@ def test_uint8_offset_boundary_is_reported_without_signed_unwrap() -> None:
     assert snapshot.delay_counts[1440] == 1  # -510 ns, not a heuristic +2 ns unwrap
 
 
+def test_zero_offset_filter_keeps_whole_sample_crossings_and_counts_only_new_rejects() -> None:
+    ch0 = _events(
+        (100, 400, 2), (200, 400, 2), (300, 400, 2), (400, 800, 2),
+        (500, 400, 0), (600, 400, 2), (700, 400, 10),
+    )
+    ch1 = _events((100, 400, 2), (200, 400, 2), (300, 400, 2), (312, 400, 2))
+    ch0["zc_offset"] = [0, 5, 5, 0, 0, 0, 0]
+    ch0["zc_estimation"] = [-10, 0, 0, 0, 0, 1, 0]
+    ch1["zc_offset"] = [5, 0, 5, 0]
+    original = ch0.copy(), ch1.copy()
+    default = CoincidenceSettings(fine_timing=True, roi_ch0=(99, 101))
+    before = _analyze(default, ch0, ch1).snapshot()
+    after = _analyze(replace(default, filter_zero_zc_offset=True), ch0, ch1).snapshot()
+
+    assert (before.pairs, before.random_pairs) == (3, 1)
+    assert before.zero_offset_rejected == (0, 0)
+    assert after.zero_offset_rejected == (1, 2)
+    assert after.cfd_skipped == before.cfd_skipped + 3
+    assert after.cfd_valid == before.cfd_valid
+    assert after.outside_roi == after.fine_out_of_range == 1
+    assert after.pairs == after.delay_counts.sum() == after.prompt_matrix.sum() == 1
+    assert after.random_pairs == after.random_matrix.sum() == 0
+    assert after.accepted_ch0 == after.accepted_ch1 == 1
+    np.testing.assert_array_equal(ch0, original[0])
+    np.testing.assert_array_equal(ch1, original[1])
+
+
+def test_zero_offset_filter_leaves_coarse_timing_unchanged() -> None:
+    snapshot = _analyze(
+        CoincidenceSettings(filter_zero_zc_offset=True),
+        _events((100, 400, 0)),
+        _events((100, 400, 2)),
+    ).snapshot()
+    assert snapshot.pairs == 1
+    assert snapshot.cfd_skipped == 0
+    assert snapshot.zero_offset_rejected == (0, 0)
+
+
 def test_fine_mode_excludes_events_without_selected_cfd_result() -> None:
     ch0 = _events((100, 160, 0x82), (200, 160, 0x80))
     ch1 = _events((103, 200, 0x82), (203, 200, 0x8A))
@@ -397,6 +492,28 @@ def _binned_peak(centers: np.ndarray, total: float, center: float, sigma: float)
     return np.asarray(total * (ndtr(upper) - ndtr(lower)), dtype=np.float64)
 
 
+@pytest.mark.parametrize("fit_y0", [True, False])
+def test_gaussian_y0_controls_background_and_degrees_of_freedom(fit_y0: bool) -> None:
+    settings = CoincidenceSettings(fine_timing=True, fit_y0=fit_y0)
+    centers = _fine_centers(settings)
+    counts = np.rint(4.0 + _binned_peak(centers, 20_000, 0.1, 0.07)).astype(np.uint64)
+    fit = fit_coincidence_peak(counts, settings)
+
+    assert fit is not None
+    if fit_y0:
+        assert fit.background_per_bin == pytest.approx(4.0, abs=0.1)
+    else:
+        assert fit.background_per_bin == 0.0
+        assert fit.envelope(np.array([fit.center_ns + 10 * fit.sigma_ns]))[0] < 1e-12
+    inside = (centers > fit.fit_low_ns) & (centers < fit.fit_high_ns)
+    model = fit.background_per_bin + _binned_peak(
+        centers[inside], fit.signal_counts, fit.center_ns, fit.sigma_ns
+    )
+    chi_squared = np.sum((counts[inside] - model) ** 2 / np.maximum(model, 1.0))
+    degrees_of_freedom = len(model) - (4 if fit_y0 else 3)
+    assert fit.reduced_chi_square == pytest.approx(chi_squared / degrees_of_freedom)
+
+
 def test_single_bin_peak_reports_its_centre_and_an_fwhm_upper_limit() -> None:
     fine = CoincidenceSettings(fine_timing=True)
     counts = np.zeros(len(_fine_centers(fine)), dtype=np.uint64)
@@ -487,6 +604,39 @@ def test_fanout_consumers_report_independent_queue_overflow() -> None:
         psd.append(_events((tick, 40, 0)))
     assert psd.drain()[1] == 1
     assert coincidence.drain()[1] == 2
+
+
+def test_live_publication_is_coalesced_but_quiet_tail_and_stop_are_published(monkeypatch):
+    from types import SimpleNamespace
+
+    from nlab.workers import coincidence_worker
+
+    now = [0.0]
+    monkeypatch.setattr(coincidence_worker, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    lanes = (McaEventBuffer(), McaEventBuffer())
+    worker = coincidence_worker.CoincidenceAnalysisThread(*lanes, CoincidenceSettings())
+    observed = []
+
+    def send(tick):
+        for lane in lanes:
+            lane.append(_events((tick, 40, 0), (tick + 100, 40, 0)))
+
+    def step(_):
+        observed.append(worker.result()[0])
+        if len(observed) == 1:
+            send(500)
+        elif len(observed) == 2:
+            now[0] = 0.11
+        else:
+            worker.request_stop()
+
+    send(100)
+    monkeypatch.setattr(worker._stop_requested, "wait", step)
+    worker.run()
+    assert worker.result()[1] is None
+    assert observed[0] is observed[1]
+    assert [s.pairs for s in observed] == [1, 1, 3]
+    assert worker.result()[0].pairs == 4
 
 
 @pytest.mark.parametrize(("operator", "fits"), [("AND", True), ("OR", False)])

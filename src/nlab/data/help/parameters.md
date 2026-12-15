@@ -111,9 +111,29 @@ The DAC control changes the analogue offset presented to the Scope ADC path.
 It is not a mathematical subtraction from a saved waveform. Keep the baseline
 and pulse inside the available ADC range to avoid clipping.
 
-Auto Setup measures a DAC sensitivity for vertical trace-drag previews. Without
-that measurement the preview is approximate. Verify the acquired waveform after
-release. Offline waveform baseline subtraction is a [different operation](#waveform-baseline).
+Auto Setup measures the DAC sensitivity for this channel before searching for
+a pulse. Scope keeps that measurement even if no pulse is found. Until then,
+vertical drag previews use an approximate sensitivity. Verify the next acquired
+waveform after release.
+
+**Move threshold with trace** links the threshold to vertical drags in the raw
+view for level and edge triggers. It starts off and is saved per channel.
+The threshold marker follows the waveform during the preview. Scope writes
+the changed settings once on release. The threshold stops at its limit.
+Manual DAC edits and
+**Periodic** mode keep the threshold fixed.
+
+Use **View → Scope Signal Bounds** to show or hide the dashed box on all
+Scope channels. It spans the full frame from time zero. Its upper and lower
+edges mark the ADC limits. Hiding the box leaves clipping warnings active.
+
+A **Preview** warning flags possible clipping while you drag. **ADC saturation**
+appears when the displayed samples reach the lower or upper ADC limit.
+If the waveform stops updating, use **Periodic** to check the baseline
+without waiting for a trigger. The viewer
+averages four samples, so brief clipping can go undetected.
+
+Offline waveform baseline subtraction is a [different operation](#waveform-baseline).
 
 ## Scope — pretrigger {#scope-pretrigger}
 
@@ -1212,6 +1232,24 @@ bins do not prove that the detector, interpolation, or calibration achieves that
 resolution. Use the record schema matched to the firmware and inspect valid
 timing counts and fit diagnostics. Keep the lower boundary below the upper one.
 
+**Settings → General Settings → Coincidence → Filter out events without ZC correction**
+skips CFD events with `zc_offset = 0` before pairing on either channel. A zero
+interpolation fraction alone is accepted. The filter defaults to off. Check
+the number of events removed from each channel in the footer. These counts
+are part of **CFD skipped**. Changing the filter during live CFD acquisition
+resets the coincidence analysis. Coarse timing and raw recordings stay unchanged.
+
+**Fit Gaussian Y0 offset** on the same settings page estimates a constant
+background in counts per bin by default. Uncheck it to fix Y0 at zero and
+refit the CFD timing peak. The histogram and event selection stay unchanged.
+Check the fitted width and reduced chi-square in the footer. Forcing a zero
+background can worsen the fit if the histogram contains background counts.
+
+To inspect small peaks, hover over the timing histogram or either energy
+spectrum and press **L**. Press it again for linear counts. Log view leaves
+zero-count bins blank and draws the fitted curve down to 0.5 counts per bin.
+Changing the display preserves the horizontal zoom and the fitted values.
+
 **References** — Constant-fraction timing, its digital form, and timing with plastic scintillators.
 
 - Gedcke, D. A., McDonald, W. J. (1968). Design of the constant fraction of pulse height trigger for optimum time resolution. *Nucl. Instrum. Methods* 58, 253–260. doi:10.1016/0029-554X(68)90473-4
@@ -2058,11 +2096,9 @@ physical calibration or prove raw-capture continuity on their own.
 ## Settings — saved configuration and restore {#settings}
 
 Save/Load Settings serializes application and device configuration. General
-Settings controls display defaults, polling, output destinations/formats, and
-optional automatic configuration restore. Its categories are listed on the left:
-Appearance, Scope display, Acquisition and monitoring, Acquisition files, and
-Configuration persistence. **OK** applies the edits made on every category's
-page, including pages no longer shown; **Cancel** discards all of them.
+Settings lists Appearance, Scope display, Acquisition and monitoring, Acquisition
+files, [Coincidence](#coincidence-timing) and Configuration persistence on the
+left. **OK** applies the edits made on every page. **Cancel** discards them all.
 
 Loading settings can write hardware and is subject to acquisition ownership.
 Review the selected file and current board rather than assuming a saved setup

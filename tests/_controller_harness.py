@@ -95,6 +95,9 @@ def _bare_controller() -> MainWindowController:
     controller._port = 30431
     controller._scope_controllers = []
     controller._current_monitor_controllers = []
+    controller._coincidence_controller = None
+    controller._coincidence_filter_zero_zc_offset = False
+    controller._coincidence_fit_y0 = True
     controller._session_replayer = SessionReplayCoordinator(controller)
     return controller
 

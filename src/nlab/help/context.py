@@ -43,7 +43,7 @@ class HelpContext:
 FORM_TOPICS: dict[str, tuple[str, dict[str, str]]] = {
     "ScopeView": ("scope", {
         "TriggerLevel": "scope-trigger", "TriggerMode": "scope-trigger",
-        "DacValue": "scope-dac", "Dac": "scope-dac",
+        "DacValue": "scope-dac", "Dac": "scope-dac", "MoveThreshold": "scope-dac",
         "Pretrigger": "scope-pretrigger", "FrameSamples": "scope-frame",
         "FrameGap": "scope-gap", "DmaEnable": "scope-dma",
         "DmaFile": "scope-dma", "Time": "duration", "ElapsedTime": "scope-run",
@@ -170,6 +170,7 @@ CLASS_TOPICS: dict[str, tuple[str, dict[str, str]]] = {
         "psu_history": "display", "dma_folder": "export", "mca_output": "mca-dma",
         "auto_configuration": "settings", "snapshot_path": "settings",
         "category_list": "settings", "timestamp_chosen_names": "export",
+        "filter_zero_zc_offset": "coincidence-timing", "fit_y0": "coincidence-timing",
     }),
     "CoincidenceController": ("coincidence", {
         "duration": "duration", "operator": "coincidence-logic",

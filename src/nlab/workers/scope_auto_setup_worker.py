@@ -152,11 +152,13 @@ class ScopeAutoSetupProcedure:
         *,
         cancelled: Callable[[], bool] = lambda: False,
         progress: Callable[[str], None] = lambda _message: None,
+        dac_slope_measured: Callable[[float], None] = lambda _slope: None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._scope = scope
         self._cancelled = cancelled
         self._progress = progress
+        self._dac_slope_measured = dac_slope_measured
         self._sleep = sleep
 
     def run(self) -> ScopeAutoSetupResult:
@@ -184,6 +186,9 @@ class ScopeAutoSetupProcedure:
             slope, trial_frames = self._measure_dac_slope(
                 state.dac_value, initial_baseline
             )
+            # The baseline response is useful even if the subsequent pulse
+            # search fails and Auto Setup restores all hardware settings.
+            self._dac_slope_measured(slope)
             trial_estimate = self._try_estimate_signal(trial_frames)
             centered_dac = self._dac_for_baseline(
                 state.dac_value, initial_baseline, 0.0, slope
@@ -490,6 +495,7 @@ class ScopeAutoSetupProcedure:
 
 class ScopeAutoSetupWorker(QObject):
     progress = Signal(str)
+    dac_slope_measured = Signal(float)
     succeeded = Signal(object)
     error = Signal(str)
     finished = Signal()
@@ -510,6 +516,7 @@ class ScopeAutoSetupWorker(QObject):
                 scope,
                 cancelled=self._stop_event.is_set,
                 progress=self.progress.emit,
+                dac_slope_measured=self.dac_slope_measured.emit,
             )
             self.succeeded.emit(procedure.run())
         except AutoSetupCancelledError:

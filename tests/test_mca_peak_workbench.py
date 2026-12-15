@@ -144,6 +144,24 @@ def test_workbench_removes_only_managed_replay_spectra(qtbot: QtBot) -> None:
     dialog.close_without_prompt()
 
 
+def test_replay_adds_both_channels_with_one_peak_search(qtbot, monkeypatch):
+    from unittest.mock import Mock
+
+    dialog = McaPeakAnalysisDialog([])
+    qtbot.addWidget(dialog)
+    spectra = [
+        Spectrum.create(label=f"CH{k}", counts=np.arange(128, dtype=np.uint32), source="mca")
+        for k in (0, 1)
+    ]
+    suggest = Mock(wraps=dialog._suggest_peaks)
+    monkeypatch.setattr(dialog, "_suggest_peaks", suggest)
+    dialog.add_spectra(spectra)
+    assert dialog._current_spectrum() is spectra[-1]
+    assert dialog.source_list.count() == 2
+    suggest.assert_called_once_with()
+    dialog.close_without_prompt()
+
+
 def test_workbench_runs_peak_fit_off_the_gui_thread(qtbot: QtBot) -> None:
     dialog = McaPeakAnalysisDialog(  # type: ignore[list-item]
         [_FakeMcaController(0, _photopeak())]

@@ -57,9 +57,21 @@ Recommended workflow:
 6. Stop before reconfiguring geometry or handing Scope DMA to Current.
 
 Scope Auto Setup can provisionally search for narrow, randomly arriving pulses
-when a forced-frame survey contains only baseline. Its measured DAC sensitivity
-makes vertical drag previews meaningful; without it, the preview is only an
-approximation.
+when a forced-frame survey contains only baseline. Scope keeps the measured
+DAC sensitivity for vertical drag previews even if the pulse search fails.
+Until Auto Setup measures the channel, the preview uses an approximate value.
+
+Enable **Move threshold with trace** in the Trigger group to keep the threshold
+at the same distance from the baseline when dragging the raw waveform. The
+setting is saved per channel and starts off. Scope uses the rounded DAC shift
+and limits the threshold to its supported range. Manual DAC edits and Periodic
+mode leave the threshold unchanged.
+
+When a level or edge no longer triggers, the viewer can keep showing the last
+capture. Select **Periodic** to inspect the baseline independently of the
+threshold. Leave headroom for pulses on both sides. The **ADC saturation**
+warning checks the displayed samples. A short clipped peak may be hidden by
+the viewer's four-sample averaging.
 
 The direct-IIO DMA path accepts complete frames only. It arms the blocking
 reader before enabling acquisition and stops the core before draining and

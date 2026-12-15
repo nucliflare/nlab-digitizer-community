@@ -2215,14 +2215,24 @@ class MCAController(QWidget):
 
         if self._dma_worker is not None:
             log.debug("MCA ch%d: stopping with DMA", self._channel)
-            self._stop_worker()
+            poller = getattr(self, "_worker", None)
+            final_read = poller is not None and poller.throttle_histogram
+            if not final_read:
+                self._stop_worker()
             # Set the worker's stop flag first so it cannot begin a new
             # steady-state refill after the final block. Then stop the pulse
             # processor; either the in-flight refill receives the padded
             # final frame or the streamer's close path performs the same stop
             # and one-second inactivity drain.
-            self._dma_worker.stop()
-            self._mca.stop()
+            try:
+                self._dma_worker.stop()
+                self._mca.stop()
+            except Exception:
+                if final_read:
+                    self._stop_worker()
+                raise
+            if final_read and poller is not None:
+                poller.request_final_readback.emit()
             self._set_controls_enabled(False)
         else:
             self._stop_worker()
@@ -2374,9 +2384,12 @@ class MCAController(QWidget):
         worker = getattr(self, "_worker", None)
         if worker is None:
             return
-        worker.read_debug_waveforms = bool(
-            getattr(self, "_session_capture_enabled", False)
-            or self.ui.plotDebug.isVisible()
+        recording = getattr(self, "_session_capture_enabled", False)
+        worker.read_debug_waveforms = recording or self.ui.plotDebug.isVisible()
+        worker.throttle_histogram = (
+            getattr(self, "_dma_worker", None) is not None
+            and not recording
+            and not self.ui.plotHistogram.isVisible()
         )
 
     def _readbacks_paused(self) -> bool:
@@ -2420,6 +2433,7 @@ class MCAController(QWidget):
             delete_thread_on_finish=False,
         )
         self._worker.readback.connect(self._on_readback)
+        self._worker.statistics_only.connect(self._on_hidden_statistics)
         self._worker.error.connect(self._on_connection_lost)
         self._worker.measurement_done.connect(self._on_measurement_done)
 
@@ -2955,6 +2969,13 @@ class MCAController(QWidget):
     # Readback handling
     # ------------------------------------------------------------------
 
+    @Slot(object)
+    def _on_hidden_statistics(self, rb: MCAReadback) -> None:
+        # Keep completion and counters at the requested polling cadence.
+        self._sync_worker_read_policy()
+        self._update_statistics(rb)
+
+    @Slot(object)
     def _on_readback(self, rb: MCAReadback) -> None:
         """Coalesce worker readbacks instead of rendering every signal.
 

@@ -60,8 +60,8 @@ Generate the UI files after a fresh clone or changes to the forms/resources.
 For subsequent launches, run `uv run nlab` from the project directory.
 
 **Settings > General Settings** lists its categories on the left (Appearance, Scope
-display, Acquisition and monitoring, Acquisition files, Configuration persistence) and
-shows the selected one on the right; **OK** applies the changes made on every page.
+display, Acquisition and monitoring, Acquisition files, Coincidence, Configuration
+persistence). **OK** applies the changes made on every page.
 
 Choose the interface theme under **Settings > General Settings > Appearance**:
 **EWT light** (default), **EWT dark** or **Classic** (the platform's native style and
@@ -98,6 +98,24 @@ If a device fails during a write, check the earlier channels before retrying.
 2. With acquisition stopped and **Record DMA frames** unchecked, run
    **Auto Setup**. Check its result, the signal polarity, and trigger settings.
 3. Click **Start** to view waveforms and **Stop** to finish.
+
+**View → Scope Signal Bounds** toggles the dashed outline on all Scope channels.
+It is on by default. Raw and Persistence show the ADC limits (−32,768 to
++32,752 raw) and the interval from zero to the end of the configured frame.
+Replay uses the recorded frame duration. The application remembers this choice
+between sessions and includes it in saved YAML settings.
+
+In the raw view, drag a trace vertically to adjust the DAC baseline. Scope
+applies the change once on release. The preview uses the channel sensitivity
+measured by **Auto Setup** even if it later finds no pulse. Until then, the
+preview uses an approximate sensitivity.
+
+Enable **Trigger → Move threshold with trace** to move the trigger level with
+the waveform. This per-channel option starts off and applies to level and edge
+triggers. The threshold stops at its limit even if the DAC can move farther.
+**Preview** warns of clipping during a drag. **ADC saturation** means a displayed
+sample reached a converter limit. Use **Periodic** to adjust the baseline if
+the current threshold prevents new captures.
 
 To check the baseline for noise and interference lines, select the **Periodic**
 trigger and turn on **View → Scope Noise Spectrum**. It averages the power
@@ -146,6 +164,32 @@ Keep the YAML and JSON files with each binary recording. Use **File → Convert
 Binary to HDF5** to convert in the background. Choose a new destination. You
 can cancel the operation without publishing a partial HDF5 file.
 
+During list-mode DMA, hidden MCA histograms are read at most once per second
+while counters and completion checks keep their normal cadence. Showing the
+histogram or recording a session restores the full polling rate. The hidden
+histogram gets a final readout when the measurement stops.
+
+Live coincidence analysis processes queued events independently of the 10 Hz
+display updates. Open **Energy matrix** to draw the latest full matrix.
+Live count axes leave headroom so small increases keep the scale steady.
+Manual zoom remains available. After Stop, wait for **Drained** before using
+the final result.
+
+In **Coincidence → Timing and spectra**, hover over the delay histogram or
+either energy spectrum and press **L** to toggle logarithmic counts for that
+plot. The horizontal zoom stays in place. Press **L** again to return to linear.
+
+Under **Settings > General Settings > Coincidence**, enable **Filter out events
+without ZC correction** to skip events with `zc_offset = 0` on either channel
+before CFD fine pairing. The filter defaults to off. Changing it during a live
+CFD run resets the coincidence analysis. Coarse timing and raw list-mode
+recordings are unaffected.
+
+On the same page, **Fit Gaussian Y0 offset** estimates a constant background
+in counts per bin by default. Clear it to fix the background at zero.
+Changing Y0 refits the existing CFD timing histogram without clearing counts.
+The footer shows the background and the reduced chi-square.
+
 **Coincidence** excludes the initial list-mode START record from event
 selection on each channel, including during replay. The recorded data retain
 the marker. This prevents a false pair at zero delay in a shared-start run.
@@ -162,6 +206,10 @@ separate binary capture's continuity independently.
 **Stop Session Recording** detaches the recorder from incoming data and lets
 the writer finish the session in the background. Wait for the finalization
 message before moving the folder, starting a new session or opening replay.
+
+When opening a session, the progress window shows file verification and MCA
+spectrum reconstruction. **Cancel** keeps the current replay open. A failed
+integrity check also leaves the current replay in place.
 
 On a connected board, leaving replay resumes previously active background
 polling. Closing the window or reconnecting cancels any pending restarts.

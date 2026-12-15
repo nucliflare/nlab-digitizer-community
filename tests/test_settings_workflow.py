@@ -94,6 +94,13 @@ def test_menu_save_writes_one_document_with_each_channel(
         configuration_settings=lambda: {"diagnostics_interval_ms": 1000},
     )
     controller._external_controllers = []
+    controller._coincidence_controller = SimpleNamespace(
+        configuration_settings=lambda: {"timing_mode": "cfd"},
+    )
+    controller._coincidence_channels = (0, 1)
+    controller._selected_coincidence_digitizer = 0
+    controller._coincidence_filter_zero_zc_offset = True
+    controller._coincidence_fit_y0 = False
     controller._window = SimpleNamespace(configuration_settings=lambda: {"show_roi": True})
     dock = SimpleNamespace(
         saveState=lambda: QByteArray(b"dock-state"),
@@ -123,6 +130,8 @@ def test_menu_save_writes_one_document_with_each_channel(
         "1": {"source": "scope-1"},
     }
     assert set(document["application"]["channels"]) == {"0", "1"}
+    assert document["application"]["coincidence"]["filter_zero_zc_offset"] is True
+    assert document["application"]["coincidence"]["fit_y0"] is False
     assert document["application"]["channels"]["0"]["psd"] == {"ratio_cut": 0.2}
     assert document["application"]["channels"]["1"]["psd"] == {"ratio_cut": 0.3}
     assert document["application"]["channels"]["0"]["current_monitor"] == {

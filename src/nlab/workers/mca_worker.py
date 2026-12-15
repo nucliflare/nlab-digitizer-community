@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -37,6 +38,8 @@ class MCAWorker(BaseWorker):
     """
 
     readback = Signal(object)
+    statistics_only = Signal(object)
+    request_final_readback = Signal()
     measurement_done = Signal()
     request_stop = Signal()
     change_interval = Signal(int)
@@ -69,6 +72,9 @@ class MCAWorker(BaseWorker):
         # pp_debug_snapshot_read() only toggles its publication semaphore for
         # the copy and keeps no other state (vdpp-pulse-processor.c).
         self.read_debug_waveforms = True
+        self.throttle_histogram = False
+        self._last_histogram_at = float("-inf")
+        self.request_final_readback.connect(self._finish_readback)
         # A close can queue STOP as soon as the worker moves to its thread.
         self.request_stop.connect(self._stop)
 
@@ -179,11 +185,21 @@ class MCAWorker(BaseWorker):
                 self._waveform_read_failing = True
         return self._last_debug1, self._last_debug2
 
-    def _tick(self) -> None:
+    @Slot()
+    def _finish_readback(self) -> None:
+        if not self._paused:
+            self._tick(final=True)
+        self._stop()
+
+    def _tick(self, *, final: bool = False) -> None:
         if self._finished:
             return
         try:
-            histogram = self._acquire_histogram()
+            now = time.monotonic()
+            full = final or not self.throttle_histogram or now - self._last_histogram_at >= 1.0
+            if full:
+                self._last_histogram_at = now
+            histogram = self._acquire_histogram() if full else np.empty(0, dtype=np.uint32)
             debug1, debug2 = self._acquire_waveforms()
             stats = self._mca.statistics
 
@@ -202,6 +218,9 @@ class MCAWorker(BaseWorker):
                 throughput_error=self._stat(stats.get_throughput_error),
             )
             measurement_in_progress = self._mca.get_measurement_in_progress()
+            if not full and self._seen_running and not measurement_in_progress:
+                rb.histogram = self._acquire_histogram()
+                full = True
         except Exception as exc:
             if is_fatal_transport_error(exc):
                 log.exception("MCA connection lost; stopping readback worker")
@@ -210,7 +229,13 @@ class MCAWorker(BaseWorker):
             else:
                 log.exception("MCA readback failed")
             return
-        self.readback.emit(rb)
+        if full:
+            self.readback.emit(rb)
+        else:
+            # Never advance a differential spectrum or record a stale snapshot.
+            self.statistics_only.emit(rb)
+        if final:
+            return
         if measurement_in_progress:
             self._seen_running = True
         elif self._seen_running:

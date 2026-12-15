@@ -1212,17 +1212,23 @@ class McaPeakAnalysisDialog(QDialog):
         spectrum_id = self._current_id()
         return self._spectra.get(spectrum_id) if spectrum_id is not None else None
 
-    def _add_spectrum(self, spectrum: Spectrum, *, select: bool = True) -> None:
+    def _register_spectrum(self, spectrum: Spectrum) -> None:
         self._spectra[spectrum.spectrum_id] = spectrum
         if spectrum.spectrum_id not in self._order:
             self._order.append(spectrum.spectrum_id)
         self._visible.setdefault(spectrum.spectrum_id, True)
+
+    def _add_spectrum(self, spectrum: Spectrum, *, select: bool = True) -> None:
+        self._register_spectrum(spectrum)
         self._rebuild_source_list(select_id=spectrum.spectrum_id if select else self._current_id())
 
     def add_spectra(self, spectra: list[Spectrum]) -> None:
         """Add externally reconstructed spectra without coupling them to file loaders."""
-        for index, spectrum in enumerate(spectra):
-            self._add_spectrum(spectrum, select=index == len(spectra) - 1)
+        for spectrum in spectra:
+            self._register_spectrum(spectrum)
+        if spectra:
+            # One selection and one peak search for the full replay bundle.
+            self._rebuild_source_list(select_id=spectra[-1].spectrum_id)
 
     def remove_spectra(self, spectrum_ids: set[str]) -> None:
         """Remove a related set of externally managed spectra in one UI rebuild."""

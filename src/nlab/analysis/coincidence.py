@@ -35,6 +35,7 @@ from __future__ import annotations
 import math
 import warnings
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import partial
 from heapq import merge
@@ -94,6 +95,8 @@ class CoincidenceSettings:
     random_sidebands: bool = True
     random_sideband_gap_q: int = 0
     record_schema: str = VDPP_ZC_CALC_SCHEMA
+    filter_zero_zc_offset: bool = False
+    fit_y0: bool = True
 
     @property
     def bin_width_ns(self) -> float:
@@ -174,11 +177,12 @@ class CoincidenceSnapshot:
     offset_boundary_pairs: int
     outside_roi: int
     energy_overflow: int
+    zero_offset_rejected: tuple[int, int] = (0, 0)
 
 
 @dataclass(frozen=True)
 class CoincidencePeakFit:
-    """Background-plus-Gaussian fit of the central coincidence peak.
+    """Gaussian fit of the central coincidence peak with optional constant background.
 
     The result describes the fitted Gaussian core, not automatically the
     complete detector CTR distribution. ``reduced_chi_square`` exposes broad
@@ -238,7 +242,7 @@ def _binned_gaussian_with_background(
     signal: float,
     center: float,
     sigma: float,
-    background: float,
+    background: float = 0.0,
     *,
     bin_width: float,
 ) -> np.ndarray:
@@ -276,7 +280,8 @@ def fit_coincidence_peak(
 ) -> CoincidencePeakFit | None:
     """Fit the dominant fine-timing peak, or return ``None`` if unqualified.
 
-    A constant-background Gaussian, integrated over each bin, is fitted in a
+    The bin-integrated Gaussian has a fitted constant background by default.
+    With fit_y0 disabled, the background is fixed at zero. The fit uses a
     local window of +/-5 estimated peak widths (at least +/-8 bins, at most
     +/-4 ns) around the highest bin. At least 100 total pairs, about 50
     fitted signal counts, and a 3-sigma peak-height significance are
@@ -319,6 +324,10 @@ def fit_coincidence_peak(
     center_span = max(width_bins, 2) * bin_width_ns
     lower = (0.0, max(float(x[0]), peak_center - center_span), sigma_low, 0.0)
     upper = (np.inf, min(float(x[-1]), peak_center + center_span), half_window, np.inf)
+    # Omitting the fourth parameter fixes the model's background at zero
+    # and gives the covariance and fit statistic the correct parameter count.
+    initial = (signal_guess, peak_center, sigma_guess, background_guess)
+    n_params = 4 if settings.fit_y0 else 3
     model = partial(_binned_gaussian_with_background, bin_width=bin_width_ns)
     # scipy.optimize (~0.3 s) is imported when a fit runs, not at app start.
     from scipy.optimize import OptimizeWarning, curve_fit
@@ -330,8 +339,8 @@ def fit_coincidence_peak(
                 model,
                 x,
                 y,
-                p0=(signal_guess, peak_center, sigma_guess, background_guess),
-                bounds=(lower, upper),
+                p0=initial[:n_params],
+                bounds=(lower[:n_params], upper[:n_params]),
                 sigma=np.sqrt(np.maximum(y, 1.0)),
                 absolute_sigma=True,
                 maxfev=20_000,
@@ -339,7 +348,8 @@ def fit_coincidence_peak(
     except (RuntimeError, TypeError, ValueError):
         return None
 
-    signal, center, sigma, background = map(float, parameters)
+    signal, center, sigma = map(float, parameters[:3])
+    background = float(parameters[3]) if settings.fit_y0 else 0.0
     if not all(math.isfinite(value) for value in (signal, center, sigma, background)):
         return None
     width_resolved = sigma >= RESOLVED_SIGMA_BINS * bin_width_ns
@@ -358,7 +368,7 @@ def fit_coincidence_peak(
         return None
 
     fitted = model(x, signal, center, sigma, background)
-    degrees_of_freedom = max(len(y) - 4, 1)
+    degrees_of_freedom = max(len(y) - n_params, 1)
     reduced_chi_square = float(
         np.sum(np.square(y - fitted) / np.maximum(fitted, 1.0)) / degrees_of_freedom
     )
@@ -380,6 +390,58 @@ def fit_coincidence_peak(
     )
 
 
+@dataclass
+class _PairLane:
+    """Sorted events. Marked CH0 anchors are closed, marked CH1 partners counted."""
+
+    time: np.ndarray
+    energy: np.ndarray
+    offset: np.ndarray
+    marked: np.ndarray
+
+    @classmethod
+    def empty(cls) -> _PairLane:
+        return cls(np.empty(0, "i8"), np.empty(0, "u2"), np.empty(0, "i2"), np.empty(0, "?"))
+
+    def take(self, index: slice | np.ndarray) -> _PairLane:
+        return _PairLane(
+            self.time[index], self.energy[index], self.offset[index], self.marked[index]
+        )
+
+    def append(self, times: np.ndarray, energies: np.ndarray, offsets: np.ndarray) -> _PairLane:
+        if not times.size:
+            return self
+        lane = _PairLane(
+            np.concatenate((self.time, times)),
+            np.concatenate((self.energy, energies)),
+            np.concatenate((self.offset, offsets)),
+            np.concatenate((self.marked, np.zeros(len(times), dtype=bool))),
+        )
+        # Fine timing can reorder events even across a block boundary.
+        tail = lane.time[max(0, len(self.time) - 1) :]
+        if np.any(tail[1:] < tail[:-1]):
+            return lane.take(lane.time.argsort(kind="stable"))
+        return lane
+
+
+def _pair_indices(left: np.ndarray, right: np.ndarray) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Expand half-open partner ranges with bounded scratch space even for dense gates."""
+    anchors = np.flatnonzero(right > left)
+    if not anchors.size:
+        return
+    counts = right[anchors] - left[anchors]
+    if counts.max() == 1:
+        yield anchors, left[anchors]
+        return
+    ends = np.cumsum(counts)
+    # A single dense block can contain quadratically many pairs.
+    for start in range(0, int(ends[-1]), 131_072):
+        slots = np.arange(start, min(start + 131_072, int(ends[-1])))
+        groups = ends.searchsorted(slots, side="right")
+        i = anchors[groups]
+        yield i, right[i] - (ends[groups] - slots)
+
+
 class CoincidenceAnalyzer:
     """Incremental matcher with exact integer event-time coordinates.
 
@@ -393,6 +455,9 @@ class CoincidenceAnalyzer:
     def __init__(self, settings: CoincidenceSettings, *, max_pending: int = 1_000_000):
         self.settings = settings
         self.max_pending = max_pending
+        self._lanes: list[_PairLane] | None = None
+        if settings.operator == "AND" and not (settings.not_ch0 or settings.not_ch1):
+            self._lanes = [_PairLane.empty(), _PairLane.empty()]
         self._events: tuple[list[_Event], list[_Event]] = ([], [])
         self._times: tuple[list[int], list[int]] = ([], [])
         self._cursor = [0, 0]
@@ -419,6 +484,7 @@ class CoincidenceAnalyzer:
         self.cfd_valid = 0
         self.psd_zc_valid = 0
         self.cfd_skipped = 0
+        self.zero_offset_rejected = [0, 0]
         self.fine_out_of_range = 0
         self.offset_boundary_pairs = 0
         self.outside_roi = 0
@@ -486,8 +552,38 @@ class CoincidenceAnalyzer:
             fine_in_range = (estimates >= FINE_RAW_MIN) & (estimates <= FINE_RAW_MAX)
             self.fine_out_of_range += int(np.count_nonzero(selected & cfd_valid & ~fine_in_range))
             eligible = cfd_valid & fine_in_range
+            if self.settings.filter_zero_zc_offset:
+                # The optional cut tests the whole-sample offset. A zero
+                # interpolation fraction alone is a valid sample crossing.
+                zero_offset = events["zc_offset"] == 0
+                self.zero_offset_rejected[channel] += int(
+                    np.count_nonzero(selected & eligible & zero_offset)
+                )
+                eligible &= ~zero_offset
             self.cfd_skipped += int(np.count_nonzero(selected & ~eligible))
             selected &= eligible
+
+        if self._lanes is not None:
+            # Reserve signed headroom for fixed-point conversion, calibration,
+            # both sidebands and the pruning horizon. Other layouts retain the
+            # original arbitrary-precision path, including overflow diagnostics.
+            if events.dtype != IIO_LM_EVENT_DTYPE or last >= 1 << 46 or max(
+                abs(calibration_q), abs(self._low_units), abs(self._high_units),
+                self.settings.random_sideband_gap_q,
+            ) >= 1 << 58:
+                self._use_scalar_events()
+            else:
+                times = ticks[selected].astype(np.int64) * COARSE_TICK_Q + calibration_q
+                offsets = events["zc_offset"][selected].astype(np.int16)
+                if self.settings.fine_timing:
+                    times += offsets.astype(np.int64) * ADC_SAMPLE_Q + estimates[selected]
+                self._lanes[channel] = self._lanes[channel].append(
+                    times, energies[selected], offsets
+                )
+                self._advance_pairs()
+                return
+
+        if self.settings.fine_timing:
             incoming: list[_Event] = []
             for tick, energy, zc_offset, zc_estimation in zip(
                 ticks[selected],
@@ -530,7 +626,10 @@ class CoincidenceAnalyzer:
         """Finalize only after both producer streams have stopped and drained."""
         terminal = (1 << 64) * COARSE_TICK_Q + 256 * ADC_SAMPLE_Q + 1
         self._watermark = [terminal, terminal]
-        self._advance()
+        if self._lanes is not None:
+            self._advance_pairs(final=True)
+        else:
+            self._advance()
 
     def snapshot(self) -> CoincidenceSnapshot:
         if self._rate:
@@ -565,7 +664,104 @@ class CoincidenceAnalyzer:
             self.offset_boundary_pairs,
             self.outside_roi,
             self.energy_overflow,
+            (self.zero_offset_rejected[0], self.zero_offset_rejected[1]),
         )
+
+    def _use_scalar_events(self) -> None:
+        """Transfer pending AND events before using unbounded Python integer times."""
+        assert self._lanes is not None
+        for channel, lane in enumerate(self._lanes):
+            for tick, energy, offset, marked in zip(
+                lane.time, lane.energy, lane.offset, lane.marked, strict=True
+            ):
+                event = _Event(
+                    int(tick), int(energy), int(offset) if self.settings.fine_timing else None
+                )
+                event.evaluated = not channel and bool(marked)
+                event.accepted = bool(marked)
+                self._events[channel].append(event)
+                self._times[channel].append(event.tick)
+        self._lanes = None
+
+    def _accept_batch(self, channel: int, lane: _PairLane, indices: np.ndarray) -> None:
+        if not indices.size:
+            return
+        self.accepted[channel] += len(indices)
+        # Native unsigned 16-bit energies shifted by two always fit the histogram.
+        np.add.at(self.energy_counts[channel], lane.energy[indices].astype(np.intp), np.uint64(1))
+        seconds = lane.time[indices] // (TIME_Q_PER_NS * 1_000_000_000)
+        # Both sets of participants are sorted. Most batches span just one second.
+        boundaries = np.flatnonzero(seconds[1:] != seconds[:-1]) + 1
+        for start, end in zip([0, *boundaries], [*boundaries, len(seconds)], strict=True):
+            key, count = seconds[start], end - start
+            second = int(key)
+            if self._rate_origin is None or second < self._rate_origin:
+                self._rate_origin = second
+            self._rate[second] = self._rate.get(second, 0) + int(count)
+            if len(self._rate) > 600:
+                del self._rate[min(self._rate)]
+
+    def _count_windows(
+        self, a: _PairLane, b: _PairLane, left: np.ndarray, right: np.ndarray, *, prompt: bool
+    ) -> None:
+        if prompt:
+            self.ambiguous += int(np.count_nonzero(right - left > 1))
+            self._accept_batch(0, a, np.flatnonzero(right > left))
+        matrix = self.prompt_matrix if prompt else self.random_matrix
+        scale = COINCIDENCE_MATRIX_CHANNELS_PER_BIN
+        for i, j in _pair_indices(left, right):
+            rows = b.energy[j].astype(np.intp) // scale
+            cells = rows * COINCIDENCE_MATRIX_BINS + a.energy[i] // scale
+            np.add.at(matrix.ravel(), cells, np.uint64(1))
+            if not prompt:
+                self.random_pairs += len(i)
+                continue
+            self.pairs += len(i)
+            bins = (b.time[j] - a.time[i] - self._low_units) // self._bin_units
+            np.add.at(self.delay_counts, bins, np.uint64(1))
+            if self.settings.fine_timing:
+                diff = np.abs(b.offset[j] - a.offset[i])
+                self.offset_boundary_pairs += int(np.count_nonzero(diff > 128))
+            partners = j if np.all(j[1:] > j[:-1]) else np.unique(j)
+            fresh = partners[~b.marked[partners]]
+            b.marked[fresh] = True
+            self._accept_batch(1, b, fresh)
+
+    def _advance_pairs(self, *, final: bool = False) -> None:
+        assert self._lanes is not None
+        a, b = self._lanes
+        if len(a.time) + len(b.time) > self.max_pending:
+            raise RuntimeError("coincidence pending-event limit exceeded; results are invalid")
+        w0, w1 = self._watermark
+        if w0 is None or w1 is None:
+            return
+        gap = self.settings.random_sideband_gap_q
+        guard = self._high_units - self._low_units + gap if self.settings.random_sidebands else 0
+        # The inclusive upper edge must lie strictly before the opposite watermark.
+        stop = len(a.time) if final else int(a.time.searchsorted(w1 - self._high_units - guard))
+        ready = np.flatnonzero(~a.marked[:stop])
+        if ready.size and b.time.size:
+            anchors = a.take(ready)
+            low = anchors.time + self._low_units
+            high = anchors.time + self._high_units
+            search = b.time.searchsorted
+            left, right = search(low), search(high, "right")
+            self._count_windows(anchors, b, left, right, prompt=True)
+            if self.settings.random_sidebands:
+                lower_end = search(low - gap) if gap else left
+                upper_start = search(high + gap, "right") if gap else right
+                self._count_windows(anchors, b, search(low - guard), lower_end, prompt=False)
+                self._count_windows(
+                    anchors, b, upper_start, search(high + guard, "right"), prompt=False
+                )
+        a.marked[:stop] = True
+        if final:
+            self._lanes = [_PairLane.empty(), _PairLane.empty()]
+            return
+        span = max(abs(self._low_units - guard), abs(self._high_units + guard))
+        cutoff = min(w0, w1) - 2 * span - 1
+        self._lanes[0] = a.take(slice(min(stop, int(a.time.searchsorted(cutoff))), None))
+        self._lanes[1] = b.take(slice(int(b.time.searchsorted(cutoff)), None))
 
     def _opposite_candidates(self, channel: int, event: _Event) -> list[_Event]:
         opposite = 1 - channel

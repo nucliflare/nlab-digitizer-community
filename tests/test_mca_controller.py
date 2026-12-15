@@ -789,6 +789,20 @@ def test_polling_is_capped_at_render_rate_unless_a_session_records() -> None:
     assert controller._worker.read_debug_waveforms is False  # hidden plot, no session
 
 
+def test_histogram_throttling_only_applies_to_hidden_unrecorded_dma():
+    controller = _poll_policy_controller(10, debug_visible=False)
+    controller._dma_worker = Mock()
+    plot = controller.ui.plotHistogram = Mock()
+    plot.isVisible.return_value = False
+    MCAController._sync_worker_read_policy(controller)
+    assert controller._worker.throttle_histogram
+    MCAController.set_session_capture_enabled(controller, True)
+    assert not controller._worker.throttle_histogram
+    plot.isVisible.return_value = True
+    MCAController.set_session_capture_enabled(controller, False)
+    assert not controller._worker.throttle_histogram
+
+
 def test_slow_requested_poll_rate_is_never_raised() -> None:
     controller = _poll_policy_controller(2, debug_visible=True)
 

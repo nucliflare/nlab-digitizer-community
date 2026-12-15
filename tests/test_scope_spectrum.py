@@ -252,6 +252,7 @@ def test_settings_round_trip_through_qsettings_and_configuration(
     controller.set_scope_spectrum_window(SpectrumWindow.FLATTOP)
     controller.set_scope_spectrum_averaging(SpectrumAveraging.EXPONENTIAL)
     controller.set_scope_spectrum_average_count(30)
+    controller.ui.cbMoveThreshold.setChecked(True)
     controller.set_scope_spectrum_unit(SpectrumUnit.ASD)
     controller.set_scope_spectrum_log_frequency(True)
     controller.set_scope_spectrum_compensation(True)
@@ -262,12 +263,15 @@ def test_settings_round_trip_through_qsettings_and_configuration(
     controller.save_display_settings()
     restored, _ = _controller(qtbot)
     assert restored._spectrum_settings() == controller._spectrum_settings()
+    assert restored.ui.cbMoveThreshold.isChecked()
     assert restored._spectrum_actions[("window", SpectrumWindow.FLATTOP)].isChecked()
     assert restored._spectrum_log_action.isChecked()
     settings_store.clear()
     fresh, _ = _controller(qtbot)
     assert fresh._spectrum.window == SpectrumWindow.HANN
+    assert not fresh.ui.cbMoveThreshold.isChecked()
     fresh.apply_configuration_settings(saved)
+    assert fresh.ui.cbMoveThreshold.isChecked()
     assert fresh._spectrum_settings() == controller._spectrum_settings()
     fresh.apply_configuration_settings({"spectrum_window": "future", "spectrum_unit": "psd"})
     assert fresh._spectrum.window == SpectrumWindow.FLATTOP

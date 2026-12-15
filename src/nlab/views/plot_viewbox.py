@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, override
 
 from pyqtgraph import PlotCurveItem, PlotDataItem, PlotWidget, ViewBox
-from PySide6.QtCore import QObject, QSettings, Qt, Signal, Slot
-from PySide6.QtGui import QPalette
+from PySide6.QtCore import QEvent, QObject, QSettings, Qt, Signal, Slot
+from PySide6.QtGui import QKeyEvent, QPalette
 from PySide6.QtWidgets import QMenu, QWidget
 
 from nlab import settings_keys
@@ -155,6 +155,36 @@ class ModifierZoomViewBox(ViewBox):  # type: ignore[misc]
         super().wheelEvent(ev, axis=axis)
 
 
+class _CountViewBox(ModifierZoomViewBox):
+    """Leave a little headroom on growing live histograms to avoid relabelling each tick."""
+
+    live = False
+    held_y: tuple[float, float] | None = None
+
+    @override
+    def childrenBounds(self, *args: Any, **kwargs: Any) -> Any:
+        bounds = super().childrenBounds(*args, **kwargs)
+        # Auto-ranging supplies the visible fractions. One-shot zoom-to-fit
+        # and manual ranges must still work on the exact data bounds.
+        if not self.live or kwargs.get("frac") is None or not self.autoRangeEnabled()[1]:
+            return bounds
+        y = bounds[1]
+        if y is None or y[1] <= y[0]:
+            self.held_y = None
+            return bounds
+        low, high = y
+        span = high - low
+        held = self.held_y
+        if (
+            held is None or low < held[0] or high > held[1]
+            or span < 0.72 * (held[1] - held[0])
+        ):
+            self.held_y = held = (low - 0.02 * span, high + 0.12 * span)
+        # pyqtgraph adds its own padding in-place.
+        bounds[1] = list(held)
+        return bounds
+
+
 class HistogramViewBox(ModifierZoomViewBox):
     """Histogram canvas with its own menu rather than generic plot transforms."""
 
@@ -165,6 +195,17 @@ class HistogramViewBox(ModifierZoomViewBox):
         self._histogram_menu.popup(ev.screenPos().toPoint())
 
 
+def is_histogram_log_shortcut(event: QEvent) -> bool:
+    """Accept L with or without Shift, once per physical key press."""
+    return (
+        event.type() == QEvent.Type.KeyPress
+        and isinstance(event, QKeyEvent)
+        and event.key() == Qt.Key.Key_L
+        and event.modifiers() in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier)
+        and not event.isAutoRepeat()
+    )
+
+
 class NLabPlotWidget(PlotWidget):  # type: ignore[misc]
     """PlotWidget that uses ModifierZoomViewBox by default.
 
@@ -172,8 +213,46 @@ class NLabPlotWidget(PlotWidget):  # type: ignore[misc]
     ``nlab.views.plot_viewbox``.
     """
 
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent=parent, viewBox=ModifierZoomViewBox())
+    def __init__(self, parent: QWidget | None = None, *, count_axis: bool = False) -> None:
+        view = _CountViewBox() if count_axis else ModifierZoomViewBox()
+        super().__init__(parent=parent, viewBox=view)
+
+    def set_live_counts(self, live: bool) -> None:
+        view = self.getViewBox()
+        if isinstance(view, _CountViewBox):
+            view.live = live
+            view.held_y = None
+
+    def configure_count_axis(self) -> None:
+        """Keep small counts readable even when the histogram is nearly empty."""
+        plot = self.getPlotItem()
+        plot.getAxis("left").enableAutoSIPrefix(False)
+        plot.ctrl.logYCheck.toggled.connect(self._sync_count_axis)
+
+    def _sync_count_axis(self, enabled: bool) -> None:
+        plot = self.getPlotItem()
+        view = plot.getViewBox()
+        if isinstance(view, _CountViewBox):
+            view.held_y = None
+        # On short plots the automatic ticks can label every log subdivision.
+        plot.getAxis("left").setTickSpacing(levels=[(1, 0)] if enabled else None)
+        if enabled:
+            # Empty bins are gaps on a log axis. Without a starting range,
+            # pyqtgraph can use the previous linear span as hundreds of decades.
+            view.setYRange(-0.2, 1.3, padding=0)
+            view.enableAutoRange(axis="y", enable=True)
+
+    def set_count_log_y(self, enabled: bool) -> None:
+        """Rescale counts without losing a manually selected horizontal range."""
+        plot = self.getPlotItem()
+        if plot.getAxis("left").logMode == enabled:
+            return
+        view = plot.getViewBox()
+        auto_x = view.autoRangeEnabled()[0]
+        x_range = view.viewRange()[0]
+        plot.setLogMode(y=enabled)  # pyqtgraph enables auto-range on both axes.
+        if not auto_x:
+            view.setXRange(*x_range, padding=0)
 
 
 class DraggableScopeCurve(PlotCurveItem):  # type: ignore[misc]

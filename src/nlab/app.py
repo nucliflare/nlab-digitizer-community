@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import cast
 
 from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QIcon, QKeyEvent, QMouseEvent, QScreen, QShowEvent
+from PySide6.QtGui import QCloseEvent, QIcon, QMouseEvent, QScreen, QShowEvent
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -44,6 +44,7 @@ from nlab.views.general_settings_dialog import (
 )
 from nlab.views.license_dialog import LicenseDialog
 from nlab.views.numeric_controls import install_numeric_input_policy
+from nlab.views.plot_viewbox import is_histogram_log_shortcut
 from nlab.views.timing_validation_dialog import TimingValidationDialog
 from nlab.views.tooltips import install_tooltip_wrapping
 
@@ -68,6 +69,7 @@ _KEY_TIMESTAMP_CHOSEN_NAMES = settings_keys.RECORDING_TIMESTAMP_CHOSEN_NAMES
 _KEY_SHOW_ROI = settings_keys.VIEW_SHOW_ROI
 _KEY_DIFFERENTIAL_HISTOGRAM = settings_keys.VIEW_DIFFERENTIAL_HISTOGRAM
 _KEY_LOG_Y = settings_keys.VIEW_LOG_Y
+_KEY_SCOPE_SIGNAL_BOUNDS = settings_keys.VIEW_SCOPE_SIGNAL_BOUNDS
 _KEY_SCOPE_DISTRIBUTION = settings_keys.VIEW_SCOPE_DISTRIBUTION
 _KEY_SCOPE_SPECTRUM = settings_keys.VIEW_SCOPE_SPECTRUM
 _KEY_MEASUREMENT_SERIES = settings_keys.MEASUREMENT_SERIES_ENABLED
@@ -78,6 +80,8 @@ _GENERAL_CONTROLLER_KEYS = {
     "scope_persistence": "general/scope_persistence",
     "scope_refresh_rate_hz": "general/scope_refresh_rate_hz",
     "mca_refresh_rate_hz": "general/mca_refresh_rate_hz",
+    "coincidence_filter_zero_zc_offset": "general/coincidence_filter_zero_zc_offset",
+    "coincidence_fit_y0": "general/coincidence_fit_y0",
     "psu_refresh_interval_ms": "general/psu_refresh_interval_ms",
     "psu_plot_time_range_s": "general/psu_plot_time_range_s",
 }
@@ -189,27 +193,14 @@ class MainAppWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def _try_scope_distribution_log_shortcut(self, event: QEvent) -> bool:
-        if (
-            event.type() == QEvent.Type.KeyPress
-            and self.isVisible()
-            and isinstance(event, QKeyEvent)
-            and event.key() == Qt.Key.Key_L
-            and event.modifiers()
-            in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier)
-            and not event.isAutoRepeat()
-        ):
+        if self.isVisible() and is_histogram_log_shortcut(event):
             return self._controller.toggle_scope_distribution_log_under_mouse()
         return False
 
     def _try_mca_log_shortcut(self, event: QEvent) -> bool:
         if (
-            event.type() == QEvent.Type.KeyPress
-            and self.isVisible()
-            and isinstance(event, QKeyEvent)
-            and event.key() == Qt.Key.Key_L
-            and event.modifiers()
-            in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier)
-            and not event.isAutoRepeat()
+            self.isVisible()
+            and is_histogram_log_shortcut(event)
             and self._controller.mca_histogram_under_mouse()
         ):
             self.ui.actionLogY.setChecked(not self.ui.actionLogY.isChecked())
@@ -259,6 +250,7 @@ class MainAppWindow(QMainWindow):
         self.ui.actionDifferentialHistogram.toggled.connect(
             self._on_differential_histogram_toggled
         )
+        self.ui.actionScopeSignalBounds.toggled.connect(self._on_scope_signal_bounds_toggled)
         self.ui.actionScopeDistribution.toggled.connect(
             self._on_scope_distribution_toggled
         )
@@ -514,6 +506,9 @@ class MainAppWindow(QMainWindow):
             ),
         )
         log_y = cast(bool, settings.value(_KEY_LOG_Y, False, type=bool))
+        scope_signal_bounds = cast(
+            bool, settings.value(_KEY_SCOPE_SIGNAL_BOUNDS, True, type=bool)
+        )
         scope_distribution = cast(
             bool, settings.value(_KEY_SCOPE_DISTRIBUTION, False, type=bool)
         )
@@ -528,6 +523,7 @@ class MainAppWindow(QMainWindow):
         self.ui.actionShowRoi.blockSignals(True)
         self.ui.actionDifferentialHistogram.blockSignals(True)
         self.ui.actionLogY.blockSignals(True)
+        self.ui.actionScopeSignalBounds.blockSignals(True)
         self.ui.actionScopeDistribution.blockSignals(True)
         self.ui.actionScopeSpectrum.blockSignals(True)
         self.ui.actionEnableSeries.blockSignals(True)
@@ -537,6 +533,7 @@ class MainAppWindow(QMainWindow):
         self.ui.actionShowRoi.setChecked(show_roi)
         self.ui.actionDifferentialHistogram.setChecked(differential_histogram)
         self.ui.actionLogY.setChecked(log_y)
+        self.ui.actionScopeSignalBounds.setChecked(scope_signal_bounds)
         self.ui.actionScopeDistribution.setChecked(scope_distribution)
         self.ui.actionScopeSpectrum.setChecked(scope_spectrum)
         self.ui.actionEnableSeries.setChecked(measurement_series)
@@ -549,6 +546,7 @@ class MainAppWindow(QMainWindow):
         self.ui.actionShowRoi.blockSignals(False)
         self.ui.actionDifferentialHistogram.blockSignals(False)
         self.ui.actionLogY.blockSignals(False)
+        self.ui.actionScopeSignalBounds.blockSignals(False)
         self.ui.actionScopeDistribution.blockSignals(False)
         self.ui.actionScopeSpectrum.blockSignals(False)
         self.ui.actionEnableSeries.blockSignals(False)
@@ -563,6 +561,7 @@ class MainAppWindow(QMainWindow):
             self.ui.actionDifferentialHistogram.isChecked(),
         )
         settings.setValue(_KEY_LOG_Y, self.ui.actionLogY.isChecked())
+        settings.setValue(_KEY_SCOPE_SIGNAL_BOUNDS, self.ui.actionScopeSignalBounds.isChecked())
         settings.setValue(_KEY_SCOPE_DISTRIBUTION, self.ui.actionScopeDistribution.isChecked())
         settings.setValue(_KEY_SCOPE_SPECTRUM, self.ui.actionScopeSpectrum.isChecked())
         settings.setValue(_KEY_MEASUREMENT_SERIES, self.ui.actionEnableSeries.isChecked())
@@ -575,6 +574,7 @@ class MainAppWindow(QMainWindow):
             "show_roi": self.ui.actionShowRoi.isChecked(),
             "differential_histogram": self.ui.actionDifferentialHistogram.isChecked(),
             "log_y": self.ui.actionLogY.isChecked(),
+            "scope_signal_bounds": self.ui.actionScopeSignalBounds.isChecked(),
             "scope_distribution": self.ui.actionScopeDistribution.isChecked(),
             "scope_spectrum": self.ui.actionScopeSpectrum.isChecked(),
             "measurement_series": self.ui.actionEnableSeries.isChecked(),
@@ -602,6 +602,7 @@ class MainAppWindow(QMainWindow):
             "show_roi": self.ui.actionShowRoi,
             "differential_histogram": self.ui.actionDifferentialHistogram,
             "log_y": self.ui.actionLogY,
+            "scope_signal_bounds": self.ui.actionScopeSignalBounds,
             "scope_distribution": self.ui.actionScopeDistribution,
             "scope_spectrum": self.ui.actionScopeSpectrum,
             "measurement_series": self.ui.actionEnableSeries,
@@ -664,6 +665,9 @@ class MainAppWindow(QMainWindow):
             self.ui.actionDifferentialHistogram.isChecked()
         )
         self._controller.set_log_y(self.ui.actionLogY.isChecked())
+        self._controller.set_scope_signal_bounds_enabled(
+            self.ui.actionScopeSignalBounds.isChecked()
+        )
         self._controller.set_scope_distribution_enabled(
             self.ui.actionScopeDistribution.isChecked()
         )
@@ -900,7 +904,10 @@ class MainAppWindow(QMainWindow):
             return
         path = Path(selected)
         try:
-            replay = self._controller.replay_session(path)
+            replay = self._controller.load_session_interactive(path, self)
+            if replay is None:
+                self.statusBar().showMessage("Session loading cancelled.", 5_000)
+                return
         except Exception as exc:
             logging.getLogger(__name__).exception("Loading session replay failed")
             QMessageBox.critical(self, "Session Replay", str(exc))
@@ -1149,6 +1156,9 @@ class MainAppWindow(QMainWindow):
 
     def _on_differential_histogram_toggled(self, checked: bool) -> None:
         self._controller.set_differential_histogram(checked)
+
+    def _on_scope_signal_bounds_toggled(self, checked: bool) -> None:
+        self._controller.set_scope_signal_bounds_enabled(checked)
 
     def _on_scope_distribution_toggled(self, checked: bool) -> None:
         self._controller.set_scope_distribution_enabled(checked)

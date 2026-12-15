@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import uproot
 import yaml
-from PySide6.QtCore import QLocale, QObject, Signal
+from PySide6.QtCore import QLocale, QObject, Qt, Signal
 from PySide6.QtWidgets import QApplication, QCheckBox, QGroupBox, QSpinBox, QWidget
 
 from nlab.analysis.coincidence import CoincidenceAnalyzer, CoincidencePeakFit, CoincidenceSettings
@@ -205,11 +205,120 @@ def test_coincidence_application_settings_round_trip(monkeypatch: pytest.MonkeyP
     controller.offset.setValue(16)
     controller.timing_mode.setCurrentIndex(controller.timing_mode.findData("coarse"))
     controller.duration.setValue(30)
+    controller.delay_plot.set_count_log_y(True)
+    controller.energy_plot1.set_count_log_y(True)
     saved = controller.configuration_settings()
+    assert saved["histogram_log_y"] == [True, False, True]
 
     restored, _, _ = _make_controller(monkeypatch)
     restored.apply_configuration_settings(saved)
     assert restored.configuration_settings() == saved
+
+
+def test_live_cfd_filter_changes_analysis_once_without_rearming(qtbot, monkeypatch):
+    controller, sync, views = _make_controller(monkeypatch)
+    qtbot.addWidget(controller)
+    for view in views:
+        view._mca.cfd_enabled = True
+        view.ui.cbCfdEnable.setChecked(True)
+    controller.timing_mode.setCurrentIndex(controller.timing_mode.findData("cfd"))
+    controller.start()
+    try:
+        assert controller._state == "running"
+        history = sync.history.copy()
+        readers = controller._buffers
+        controller.set_filter_zero_zc_offset(True)
+        controller.set_filter_zero_zc_offset(True)
+        assert sync.history == history
+        assert controller._buffers is readers
+        assert controller._run_settings.filter_zero_zc_offset
+        assert all(view.coincidence_active for view in views)
+    finally:
+        controller._begin_stop(None)
+        controller.finish_shutdown_sync()
+
+    controller.set_filter_zero_zc_offset(False)
+    manifest = controller._finished_manifest
+    assert manifest["analysis"]["filter_zero_zc_offset"] is True
+    assert [
+        epoch["settings"]["filter_zero_zc_offset"] for epoch in manifest["analysis_epochs"]
+    ] == [False, True]
+
+
+@pytest.mark.parametrize("during_stop", [False, True])
+def test_y0_refits_live_and_drained_counts_without_restarting(qtbot, monkeypatch, during_stop):
+    controller, sync, views = _make_controller(monkeypatch)
+    qtbot.addWidget(controller)
+    for view in views:
+        view._mca.cfd_enabled = True
+        view.ui.cbCfdEnable.setChecked(True)
+    controller.timing_mode.setCurrentIndex(controller.timing_mode.findData("cfd"))
+
+    # One isolated pair per timestamp, with a Gaussian on four counts/bin.
+    bins = np.arange(-15, 16)
+    counts = np.rint(4 + 500 * np.exp(-0.5 * bins**2)).astype(int)
+    delta_q = np.repeat((bins + 0.5) * TIME_Q_PER_NS / 16, counts)
+    ch0 = np.zeros(len(delta_q), dtype=IIO_LM_EVENT_DTYPE)
+    ch0["timestamp"] = 100 * np.arange(1, len(ch0) + 1)
+    ch0["trapezoid_energy"] = 400
+    ch0["marker"] = 2
+    ch0["zc_offset"] = 5
+    ch0["zc_estimation"] = -TIME_Q_PER_NS
+    ch1 = ch0.copy()
+    ch1["zc_estimation"] = delta_q - TIME_Q_PER_NS
+
+    controller.start()
+    try:
+        history = sync.history.copy()
+        controller._buffers[0].append(ch0)
+        controller._buffers[1].append(ch1)
+        qtbot.waitUntil(lambda: controller._timing_fit is not None)
+        assert controller._timing_fit.background_per_bin > 3
+        live = controller._last_rendered_snapshot
+        controller.set_fit_y0(False)
+        qtbot.waitUntil(lambda: controller._timing_fit is not None)
+        assert controller._timing_fit.background_per_bin == 0
+        assert "Y0 fixed at 0" in controller.timing_fit_label.text()
+        assert controller._last_rendered_snapshot is live
+        assert len(controller._analysis_epochs) == 1
+        assert sync.history == history
+    finally:
+        controller._begin_stop(None)
+        if during_stop:
+            controller.set_fit_y0(True)
+        controller.finish_shutdown_sync()
+
+    controller._render()
+    drained = controller._last_rendered_snapshot
+    assert drained.pairs == len(ch0)
+    if not during_stop:
+        controller.set_fit_y0(True)
+    qtbot.waitUntil(lambda: controller._timing_fit is not None)
+    assert controller._timing_fit.background_per_bin > 3
+    assert controller._last_rendered_snapshot is drained
+    assert controller._finished_manifest["analysis"]["fit_y0"] is False
+    assert controller._finished_manifest["timing_fit"]["background_per_bin"] == 0
+
+
+def test_replay_uses_recorded_zc_filter_and_shows_per_channel_counts(qtbot, monkeypatch):
+    controller, _, _ = _make_controller(monkeypatch)
+    qtbot.addWidget(controller)
+    events = np.zeros(2, dtype=IIO_LM_EVENT_DTYPE)
+    events["timestamp"] = [100, 200]
+    events["marker"] = 2
+    events["zc_offset"] = [0, 5]
+    controller.begin_session_replay(
+        CoincidenceSettings(fine_timing=True, filter_zero_zc_offset=True)
+    )
+    try:
+        controller.display_session_replay_events(0, events)
+        controller.display_session_replay_events(1, events[1:])
+        controller.finish_session_replay()
+        assert controller._last_rendered_snapshot.pairs == 1
+        assert "ZC offset 0 skipped (CH0/CH1): 1/0" in controller.counts_label.text()
+    finally:
+        controller.end_session_replay()
+    assert not controller._filter_zero_zc_offset
 
 
 def test_fine_precision_requires_explicit_mode_and_both_mca_cfd_controls(
@@ -397,6 +506,62 @@ def test_all_coincidence_plots_use_independent_axis_modifier_zoom(
         assert isinstance(plot.getViewBox(), ModifierZoomViewBox)
     assert controller.matrix_plot.getViewBox().state["aspectLocked"] is False
     assert controller.matrix_plot.getViewBox().state["defaultPadding"] == 0.0
+
+
+def test_l_toggles_only_the_hovered_coincidence_histogram(qtbot, monkeypatch):
+    controller, _, _ = _make_controller(monkeypatch)
+    qtbot.addWidget(controller)
+    controller.show()
+    plots = (controller.delay_plot, controller.energy_plot0, controller.energy_plot1)
+    for plot in plots:
+        monkeypatch.setattr(plot, "underMouse", lambda p=plot: p is hovered)
+    hovered = plots[0]
+    hovered.setXRange(-30, -10, padding=0)
+    # The key goes to a different widget. No click on the plot is required.
+    qtbot.keyClick(controller.duration, Qt.Key.Key_L, Qt.KeyboardModifier.ControlModifier)
+    assert not hovered.getAxis("left").logMode
+    qtbot.keyClick(controller.duration, Qt.Key.Key_L)
+    assert [p.getAxis("left").logMode for p in plots] == [True, False, False]
+    assert not hovered.getAxis("bottom").logMode
+    assert hovered.viewRange()[0] == pytest.approx([-30, -10])
+    assert -1 < hovered.viewRange()[1][0] < 0 < hovered.viewRange()[1][1] < 3
+
+    hovered = plots[1]
+    qtbot.keyClick(controller.duration, Qt.Key.Key_L, Qt.KeyboardModifier.ShiftModifier)
+    assert [p.getAxis("left").logMode for p in plots] == [True, True, False]
+    qtbot.keyClick(controller.duration, Qt.Key.Key_L)
+    assert not hovered.getAxis("left").logMode
+    controller.result_tabs.setCurrentIndex(controller._matrix_tab_index)
+    qtbot.keyClick(controller.duration, Qt.Key.Key_L)
+    assert not hovered.getAxis("left").logMode  # Its tab is hidden.
+
+
+def test_log_delay_keeps_single_counts_and_trims_only_the_displayed_fit(qtbot, monkeypatch):
+    controller, _, _ = _make_controller(monkeypatch)
+    qtbot.addWidget(controller)
+    controller.show()
+    plot = controller.delay_plot
+    monkeypatch.setattr(plot, "underMouse", lambda: True)
+    fit = CoincidencePeakFit(
+        center_ns=-21.0, sigma_ns=0.05, fwhm_ns=0.118, fwhm_uncertainty_ns=0.001,
+        amplitude_per_bin=20_000.0, background_per_bin=0.0, signal_counts=42_000.0,
+        reduced_chi_square=1.2, fit_low_ns=-22.0, fit_high_ns=-20.0,
+    )
+    settings = CoincidenceSettings(fine_timing=True)
+    snapshot = CoincidenceAnalyzer(settings).snapshot()
+    snapshot.delay_counts[2:5] = [1, 10, 20_000]
+    controller._render_session_snapshot(snapshot, settings, calculate_fit=False, timing_fit=fit)
+    original_fit = controller.delay_fit_curve.yData.copy()
+    qtbot.keyClick(controller.duration, Qt.Key.Key_L)
+    plot.getViewBox().updateAutoRange()
+    assert -2 < plot.viewRange()[1][0] <= 0
+    assert plot.viewRange()[1][1] > 4
+    np.testing.assert_allclose(controller.delay_curve.getData()[1][2:4], [0, 1])
+    assert controller._timing_fit is fit
+    assert controller._last_rendered_snapshot is snapshot
+    qtbot.keyClick(controller.duration, Qt.Key.Key_L)
+    np.testing.assert_array_equal(controller.delay_fit_curve.yData, original_fit)
+    np.testing.assert_array_equal(controller.delay_curve.yData, snapshot.delay_counts)
 
 
 def test_timing_fit_is_rendered_and_preserved_in_session_manifest(
@@ -854,6 +1019,48 @@ def test_blocked_start_keeps_the_previous_measurement_export_record(
     assert record["matrix_exports"] == [str(first), str(second)]
     assert record["analysis_epochs"] == epochs
     assert list(tmp_path.glob("*_session.yaml")) == [measured_yaml]
+
+
+def test_live_count_auto_range_holds_small_growth_and_respects_manual_zoom(qtbot, monkeypatch):
+    controller, _, _ = _make_controller(monkeypatch)
+    qtbot.addWidget(controller)
+    plot, curve = controller.delay_plot, controller.delay_curve
+    view = plot.getViewBox()
+    plot.set_live_counts(True)
+
+    def update(peak):
+        curve.setData(np.arange(4), np.array([0, peak, 0]))
+        view.updateAutoRange()
+        return view.viewRange()[1]
+
+    initial = update(100)
+    assert update(104) == initial
+    assert update(200)[1] > 200
+    view.setYRange(2, 50, padding=0)
+    assert update(400) == [2, 50]
+    plot.set_count_log_y(True)
+    assert 2.6 < update(400)[1] < 4
+    plot.set_live_counts(False)
+    plot.set_count_log_y(False)
+    assert update(100)[1] < initial[1]
+
+
+def test_held_spectra_keep_exact_step_edges_and_matrix_draws_on_demand(qtbot, monkeypatch):
+    controller, _, _ = _make_controller(monkeypatch)
+    qtbot.addWidget(controller)
+    snapshot = CoincidenceAnalyzer(CoincidenceSettings()).snapshot()
+    snapshot.energy_ch0[3:5] = 9
+    snapshot.energy_ch0[-1] = 1
+    render = Mock(wraps=controller._render_matrix)
+    monkeypatch.setattr(controller, "_render_matrix", render)
+    controller._render_session_snapshot(snapshot, CoincidenceSettings(), calculate_fit=False)
+    curve = controller.energy_curve0
+    assert len(curve.yData) == 4
+    np.testing.assert_equal(np.repeat(curve.yData, np.diff(curve.xData)), snapshot.energy_ch0)
+    render.assert_not_called()
+    controller.result_tabs.setCurrentIndex(controller._matrix_tab_index)
+    render.assert_called_once()
+    assert controller.btnExportMatrix.isEnabled()
 
 
 def test_live_render_shows_the_analysis_thread_fit_without_fitting(

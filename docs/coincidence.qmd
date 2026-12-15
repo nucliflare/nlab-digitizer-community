@@ -68,6 +68,17 @@ One event may participate in several AND pairs. The GUI therefore distinguishes
 pair count, unique participating events per channel, and anchors with multiple
 partners. Do not use the pair count as a synonym for unique physical pulses.
 
+## Inspecting weak peaks
+
+In **Timing and spectra**, hover over the delay plot or either energy spectrum
+and press **L** to switch between linear and logarithmic counts. Each plot
+keeps its own scale and horizontal zoom. Saved settings include all three scales.
+
+Zero-count bins are blank on the log scale. The displayed Gaussian curve stops
+below half a count per bin so its tails do not compress the visible peaks.
+Switching scales preserves the fit, the gates and all accumulated counts.
+The **Energy matrix** tab has its own color scale.
+
 ## Timing convention
 
 The signed raw difference is:
@@ -98,9 +109,38 @@ exact 62.5 ps bins.
 crossings but never guesses an unwrap. A producer configuration that overflows
 this field is not qualified for fine timing.
 
-With enough pairs and a significant local maximum, the GUI overlays a guarded
-constant-background Gaussian-core fit. The Gaussian is integrated over each
-62.5 ps bin, and the fit window follows the peak: ±5 estimated peak widths
+### Optional zero-offset filter
+
+**Settings → General Settings → Coincidence → Filter out events without ZC correction**
+is off by default. In CFD fine mode it excludes events with `zcOffset = 0` on
+either channel after energy and CFD qualification, before event logic, prompt
+pairing and random sidebands. A valid event with `zcOffset > 0` and
+`fineRaw = 0` still qualifies. Check the effect on the main peak as well as
+satellites because a zero offset can represent a real crossing.
+
+The CH0/CH1 rejection counts in the footer are events included in **CFD skipped**.
+Changing the filter during a live CFD run starts a fresh analysis interval.
+Raw list-mode files keep every record. Coarse timing ignores the filter.
+Session replay uses the filter saved in the session configuration and defaults
+to off for older recordings.
+
+### Timing fit
+
+**Settings → General Settings → Coincidence → Fit Gaussian Y0 offset** is on
+by default. The fit estimates the peak area, centre, width and a constant
+nonnegative background Y0 in counts per bin. Uncheck the box to fix Y0 at zero
+and fit the remaining three parameters. Reduced chi-square uses the number of
+fitted bins minus the number of free parameters. A zero background removes
+the flat tails of the fitted curve and can change the width and fit quality.
+
+Switching Y0 refits the accumulated histogram without restarting acquisition
+or clearing counts. After STOP it updates the displayed curve and statistics
+while preserving the original measurement record. Session replay uses the
+saved model. Sessions without this setting retain the fitted background.
+
+With enough pairs and a significant local maximum, the GUI overlays a
+Gaussian-core fit. The Gaussian is integrated over each 62.5 ps bin.
+The fit window extends ±5 estimated peak widths
 around the highest bin, at least ±8 bins and at most ±4 ns, so broad structure
 a few nanoseconds away does not outweigh a narrow line. The fitted Gaussian is
 drawn as an envelope sampled finely around its core, with the expected count

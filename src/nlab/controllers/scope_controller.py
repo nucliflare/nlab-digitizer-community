@@ -27,6 +27,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QAction, QActionGroup, QCursor
 from PySide6.QtWidgets import (
     QFileDialog,
+    QGraphicsRectItem,
     QLabel,
     QMenu,
     QSizePolicy,
@@ -122,6 +123,10 @@ _SCOPE_CONTROL_TOOLTIPS = {
     "comboTriggerMode": "Selects the condition that starts each scope frame.",
     "spinTriggerLevel": "Sets the raw ADC threshold used by the selected trigger mode.",
     "spinDacValue": "Sets the analog front-end baseline (DC offset) DAC code.",
+    "cbMoveThreshold": (
+        "Drag the raw trace to move the trigger level by the same vertical offset, "
+        "up to the trigger limits. Manual DAC edits keep the threshold fixed."
+    ),
     "spinPretrigger": (
         "Sets the pretrigger duration in nanoseconds (2 ns per full-rate ADC sample)."
     ),
@@ -141,6 +146,16 @@ _SCOPE_CONTROL_TOOLTIPS = {
     ),
 }
 
+# CH1 bench measurement (2026-12-14): DAC 286 -> 479 moved the quiet
+# baseline from 25126 to 684 ADC counts. The analogue gain is board-specific
+# (PetaLinux 98ced6f, vdpp-afe-dac/README), so prefer a channel measurement.
+_APPROX_ADC_PER_DAC = -126.6
+
+# PetaLinux 98ced6f docs/user-api.md, "Sample scale": current signed
+# 12-bit samples occupy the high 12 bits. Use these rails for display only.
+_ADC_LOW = -32_768
+_ADC_HIGH = 32_752
+
 _SPECTRUM_COUNTS = (10, 30, 100, 300, 1000, 0)
 _SPECTRUM_SETTINGS = (
     "window", "averaging", "average_count", "unit", "log_frequency", "mean4_compensation",
@@ -154,6 +169,10 @@ _SPECTRUM_SPUR_INTERVAL_S = 0.5
 _SPECTRUM_NOT_VALIDATED = "Software analysis; not validated on live hardware."
 
 
+def _setting_flag(value: object) -> bool:
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
 class DisplayMode(IntEnum):
     PERSISTENCE = 0
     RAW = 1
@@ -164,6 +183,7 @@ class _WaveformDragState:
     x: np.ndarray
     y: np.ndarray
     dac_value: int
+    trigger_level: int | None
     pretrigger_ns: int
     adc_per_dac: float
     status_text: str
@@ -184,13 +204,11 @@ class ScopeController(QWidget):
     Widget ranges and defaults are driven entirely by Scope.specs at runtime.
     """
 
-    # Fixed vertical raster resolution (~62 ADC codes per row over the 64k
-    # display range). It no longer scales with frame length: at 20 rows per
-    # column a 4096-sample frame needed an 84 MB float image (~100 ms per
-    # frame to rasterize and paint); this keeps it at a few ms.
+    # Keep persistence memory independent of frame duration in the Y axis.
     _PERSISTENCE_ROWS = 1024
-    _Y_MIN = -32_000
-    _Y_MAX = 32_000
+    # Leave room to grab a saturated trace or a marker at either rail.
+    _Y_MIN = -34_000
+    _Y_MAX = 34_000
     # The scope captures raw ADC samples at 500 MSPS (2 ns/sample).  Its
     # lightweight viewer memory contains one four-sample boxcar average per
     # 125 MHz datapath beat, hence one displayed point every 8 ns. See the
@@ -263,6 +281,7 @@ class ScopeController(QWidget):
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(250)
         self._elapsed_timer.timeout.connect(self._update_elapsed_time)
+        self._signal_bounds_enabled = True
         self._distribution_enabled = False
         self._amplitude_histogram = AccumulatedAmplitudeHistogram()
         self._spectrum_enabled = False
@@ -479,6 +498,9 @@ class ScopeController(QWidget):
             self.ui.dialPersistence.setValue(int(v))
         if (v := s.value(self._settings_key("refresh_rate"))) is not None:
             self.ui.spinRefreshRate.setValue(int(v))
+        self.ui.cbMoveThreshold.setChecked(
+            _setting_flag(s.value(self._settings_key("move_threshold_with_trace")))
+        )
         stored = {
             name: s.value(self._settings_key(f"spectrum_{name}")) for name in _SPECTRUM_SETTINGS
         }
@@ -491,6 +513,9 @@ class ScopeController(QWidget):
         s.setValue(self._settings_key("display_mode"), self.ui.comboDisplayMode.currentIndex())
         s.setValue(self._settings_key("persistence"), self.ui.dialPersistence.value())
         s.setValue(self._settings_key("refresh_rate"), self.ui.spinRefreshRate.value())
+        s.setValue(
+            self._settings_key("move_threshold_with_trace"), self.ui.cbMoveThreshold.isChecked()
+        )
         for name, value in self._spectrum_settings().items():
             s.setValue(self._settings_key(f"spectrum_{name}"), value)
 
@@ -503,6 +528,7 @@ class ScopeController(QWidget):
             "measurement_time_s": self.ui.spinTime.value(),
             "series_runs": self._series.runs(),
             "dma_enabled": self.ui.cbDmaEnable.isChecked(),
+            "move_threshold_with_trace": self.ui.cbMoveThreshold.isChecked(),
             "histogram_mode": self._amplitude_histogram.mode.value,
             **{f"spectrum_{name}": value for name, value in self._spectrum_settings().items()},
         }
@@ -523,6 +549,8 @@ class ScopeController(QWidget):
             self._series.set_runs(int(settings["series_runs"]))
         if "dma_enabled" in settings:
             self.ui.cbDmaEnable.setChecked(bool(settings["dma_enabled"]))
+        if "move_threshold_with_trace" in settings:
+            self.ui.cbMoveThreshold.setChecked(_setting_flag(settings["move_threshold_with_trace"]))
         if "histogram_mode" in settings:
             try:
                 self.set_scope_distribution_mode(HistogramMode(settings["histogram_mode"]))
@@ -535,8 +563,8 @@ class ScopeController(QWidget):
         self.save_display_settings()
 
     def reset_zoom(self) -> None:
-        """Reset the waveform plot to its default fixed range."""
-        self._update_axis_ranges()
+        """Fit the current live or recorded frame without rescaling its samples."""
+        self._fit_waveform_view()
         if self._amplitude_histogram.mode == HistogramMode.INTEGRAL:
             self._reset_distribution_zoom()
 
@@ -559,7 +587,8 @@ class ScopeController(QWidget):
         finally:
             self.ui.comboDisplayMode.blockSignals(blocked)
         self._set_display_mode(DisplayMode.RAW)
-        self._raw_curve.setData([], [])
+        self._clear_waveform()
+        self._signal_bounds.hide()
         self._threshold_line.setVisible(False)
         self._pretrigger_line.setVisible(False)
         self._apply_session_replay_controls()
@@ -648,24 +677,18 @@ class ScopeController(QWidget):
         if len(waveform) == 0 or sample_period_ns <= 0:
             return
         frame_duration_ns = max(sample_period_ns, len(waveform) * sample_period_ns)
-        self._time_scale = time_axis_scale(frame_duration_ns)
+        self._set_waveform_extent(frame_duration_ns)
         x_time = (
             np.arange(len(waveform), dtype=np.float64)
             * sample_period_ns
             / self._time_scale.ns_per_unit
         )
         self._raw_curve.setData(x_time, waveform)
+        self._update_adc_warning(waveform)
         self._time_axis_label.setText(
             f"Recorded time [{self._time_scale.unit}]  "
             f"({sample_period_ns} ns/sample; {source} stream)"
         )
-        view = self._plot_item.getViewBox()
-        view.setXRange(
-            0,
-            frame_duration_ns / self._time_scale.ns_per_unit,
-            padding=0,
-        )
-        view.setYRange(self._Y_MIN, self._Y_MAX, padding=0)
         self.status.setText(
             "Replaying recorded Scope: "
             f"{elapsed_ns / 1_000_000_000:.3f} / "
@@ -769,7 +792,7 @@ class ScopeController(QWidget):
             autoLevels=False,
             levels=(0, 1),
         )
-        self._raw_curve.setData([], [])
+        self._clear_waveform()
         self._sync_pretrigger_line_from_widget()
         self._update_axis_ranges()
         self._update_frame_gap_enabled()
@@ -840,6 +863,7 @@ class ScopeController(QWidget):
             self.ui.spinDacValue,
             lambda v: self._scope.set_dac_value(v),
         )
+        self.ui.cbMoveThreshold.toggled.connect(self._update_waveform_drag_enabled)
         self._raw_curve.drag_started.connect(self._on_waveform_drag_started)
         self._raw_curve.drag_moved.connect(self._on_waveform_drag_moved)
         self._raw_curve.drag_finished.connect(self._on_waveform_drag_finished)
@@ -1021,6 +1045,13 @@ class ScopeController(QWidget):
             and self._pretrigger_line_drag is None
         )
         self._raw_curve.setDragEnabled(enabled)
+        link = self.ui.cbMoveThreshold
+        link.setEnabled(
+            enabled and self.ui.comboTriggerMode.currentData() in _PULSE_SYNCHRONISED_TRIGGERS
+        )
+        # At saturation the marker can cover the entire baseline. Give the
+        # linked trace first choice of the drag so it can be moved back.
+        self._threshold_line.setZValue(-1 if link.isEnabled() and link.isChecked() else 10)
         self._raw_curve.setToolTip(
             "Drag the live waveform: horizontal = pretrigger, vertical = DAC baseline"
             if enabled else ""
@@ -1031,24 +1062,16 @@ class ScopeController(QWidget):
         if x is None or y is None or len(x) == 0:
             self._raw_curve.cancelDrag()
             return
-        dac_spec = self._scope.specs[ScopeParam.DAC_VALUE]
-        adc_spec = self._scope.specs[ScopeParam.TRIGGER_LEVEL]
-        assert isinstance(dac_spec, RangeSpec)
-        assert isinstance(adc_spec, RangeSpec)
-        # The AFE DAC driver does not define an analogue ADC-counts/code scale.
-        # Operator observation on the current board (2026-09-16): increasing
-        # the DAC moves the signal down. Auto Setup measures the real slope;
-        # until then only the negative sign is observed, and the full ADC span
-        # per DAC span is an approximate UI preview sensitivity.
-        fallback_slope = -(adc_spec.max_val - adc_spec.min_val) / (
-            dac_spec.max_val - dac_spec.min_val
-        )
+        link = self.ui.cbMoveThreshold
         self._waveform_drag = _WaveformDragState(
             x=np.array(x, copy=True),
             y=np.array(y, copy=True),
             dac_value=self.ui.spinDacValue.value(),
+            trigger_level=(
+                self.ui.spinTriggerLevel.value() if link.isEnabled() and link.isChecked() else None
+            ),
             pretrigger_ns=self.ui.spinPretrigger.value(),
-            adc_per_dac=self._dac_adc_slope or fallback_slope,
+            adc_per_dac=self._dac_adc_slope or _APPROX_ADC_PER_DAC,
             status_text=self.status.text(),
         )
         self._pretrigger_line.setMovable(False)
@@ -1067,28 +1090,43 @@ class ScopeController(QWidget):
         dac_spin.setValue(dac_value)
         x_shift = (pre_ns - state.pretrigger_ns) / self._time_scale.ns_per_unit
         y_shift = (dac_value - state.dac_value) * state.adc_per_dac
-        self._raw_curve.setData(state.x + x_shift, state.y + y_shift)
+        # Always offset the original threshold by the quantized DAC movement.
+        # The spin box clamps to the device range and mirrors the marker and slider.
+        threshold = ""
+        if state.trigger_level is not None:
+            target = state.trigger_level + round(y_shift)
+            level = self.ui.spinTriggerLevel
+            level.setValue(target)
+            threshold = f", threshold {level.value()}"
+            if level.value() != target:
+                threshold += " (limit reached)"
+        preview = state.y + y_shift
+        if y_shift:
+            # Limit only this temporary drawing, never the acquired samples.
+            np.clip(preview, _ADC_LOW, _ADC_HIGH, out=preview)
+        self._raw_curve.setData(state.x + x_shift, preview)
+        self._update_adc_warning(preview, preview=bool(y_shift))
         calibration = "" if self._dac_adc_slope is not None else " (DAC preview approximate)"
         self.status.setText(
-            f"Drag preview: DAC {dac_value}, pretrigger {pre_ns} ns{calibration}"
+            f"Drag preview: DAC {dac_value}{threshold}, pretrigger {pre_ns} ns{calibration}"
         )
 
     def _on_waveform_drag_finished(self, cancelled: bool) -> None:
-        if self._replay_hardware_interlocked:
-            self._raw_curve.cancelDrag()
-            return
         state = self._waveform_drag
         if state is None:
             return
         self._waveform_drag = None
         dac_value = self.ui.spinDacValue.value()
         pretrigger_ns = self.ui.spinPretrigger.value()
-        if cancelled or (
+        if cancelled or self._replay_hardware_interlocked or (
             dac_value == state.dac_value and pretrigger_ns == state.pretrigger_ns
         ):
             self.ui.spinDacValue.setValue(state.dac_value)
             self.ui.spinPretrigger.setValue(state.pretrigger_ns)
+            if state.trigger_level is not None:
+                self.ui.spinTriggerLevel.setValue(state.trigger_level)
             self._raw_curve.setData(state.x, state.y)
+            self._update_adc_warning(state.y)
             self.status.setText(state.status_text)
             self._update_waveform_drag_enabled()
             return
@@ -1102,6 +1140,9 @@ class ScopeController(QWidget):
                 )
             if dac_value != state.dac_value:
                 self._scope.set_dac_value(dac_value)
+                level = self.ui.spinTriggerLevel.value()
+                if state.trigger_level is not None and level != state.trigger_level:
+                    self._scope.set_trigger_level(level)
         except Exception as exc:
             log.exception("Scope ch%d: waveform drag update failed", self._channel)
             readback_failed = False
@@ -1110,10 +1151,13 @@ class ScopeController(QWidget):
                     self._scope.get_pretrigger_samples() * self._SAMPLE_PERIOD_NS
                 )
                 self.ui.spinDacValue.setValue(self._scope.get_dac_value())
+                if state.trigger_level is not None:
+                    self.ui.spinTriggerLevel.setValue(self._scope.get_trigger_level())
             except Exception:
                 readback_failed = True
                 log.exception("Scope ch%d: waveform drag readback failed", self._channel)
             self._raw_curve.setData(state.x, state.y)
+            self._update_adc_warning(state.y)
             detail = "; hardware state unknown—reconnect" if readback_failed else ""
             self.status.setText(f"Waveform drag failed: {exc}{detail}")
             self._update_waveform_drag_enabled()
@@ -1122,15 +1166,12 @@ class ScopeController(QWidget):
         self._waveform_pending_status = state.status_text
         self._update_waveform_drag_enabled()
         if self._refresh_timer.isActive():
-            self.status.setText(
-                "DAC/pretrigger applied; showing preview until the next live frame"
-            )
+            self.status.setText("Settings applied. Showing preview until the next live frame")
             self._request_frame()
         else:
             self._raw_curve.setData(state.x, state.y)
-            self.status.setText(
-                "DAC/pretrigger applied; acquire a frame to see the actual waveform"
-            )
+            self._update_adc_warning(state.y)
+            self.status.setText("Settings applied. Acquire a frame to see the actual waveform")
 
     def _on_trigger_mode_changed(self, index: int) -> None:
         if self._replay_hardware_interlocked:
@@ -1140,6 +1181,7 @@ class ScopeController(QWidget):
             return
         mode = TriggerMode(value)
         self._scope.set_trigger_mode(mode)
+        self._update_waveform_drag_enabled()
         self._configure_sum_controls()
         self._update_frame_gap_enabled()
 
@@ -1153,7 +1195,7 @@ class ScopeController(QWidget):
         )
         self.ui.cbDmaEnable.setEnabled(not is_sum and not self._replay_hardware_interlocked)
         if is_sum:
-            self._raw_curve.clear()
+            self._clear_waveform()
             self.status.setText(
                 "Periodic sums belong to Current. Select a waveform trigger "
                 "to use Scope."
@@ -1578,7 +1620,7 @@ class ScopeController(QWidget):
         self._raw_curve.cancelDrag()
         self._cancel_pretrigger_line_drag()
         if self._waveform_pending_status is not None:
-            self._raw_curve.setData([], [])
+            self._clear_waveform()
             self._waveform_pending_status = None
             self._update_waveform_drag_enabled()
         if self._auto_setup_thread is not None:
@@ -1751,7 +1793,7 @@ class ScopeController(QWidget):
         self._raw_curve.cancelDrag()
         self._cancel_pretrigger_line_drag()
         if self._waveform_pending_status is not None:
-            self._raw_curve.setData([], [])
+            self._clear_waveform()
             self._waveform_pending_status = None
             self._update_waveform_drag_enabled()
         self._refresh_timer.stop()
@@ -1835,6 +1877,7 @@ class ScopeController(QWidget):
 
         thread.started.connect(worker.run)
         worker.progress.connect(self.status.setText)
+        worker.dac_slope_measured.connect(self._on_dac_slope_measured)
         worker.succeeded.connect(self._on_auto_setup_succeeded)
         worker.error.connect(self._on_auto_setup_error)
         worker.finished.connect(thread.quit, Qt.ConnectionType.DirectConnection)
@@ -1857,6 +1900,10 @@ class ScopeController(QWidget):
         self.ui.btnDmaFile.setEnabled(not busy)
         self.ui.btnAutoSetup.setEnabled(self._scope.dac_available())
         self.ui.btnAutoSetup.setText("Cancel Auto" if busy else "Auto Setup")
+
+    @Slot(float)
+    def _on_dac_slope_measured(self, slope: float) -> None:
+        self._dac_adc_slope = slope
 
     def _on_auto_setup_succeeded(self, result: ScopeAutoSetupResult) -> None:
         self._auto_setup_result = result
@@ -1902,8 +1949,6 @@ class ScopeController(QWidget):
                     f"Auto Setup failed: {error or 'unknown error'}"
                 )
             else:
-                self._dac_adc_slope = result.dac_slope
-
                 frame = result.frame[: self._frame_samples_from_ui() // 4]
                 raw_time = np.arange(len(frame)) * self._VIEWER_POINT_PERIOD_NS
                 self._on_frame_received([raw_time, frame])
@@ -1990,6 +2035,7 @@ class ScopeController(QWidget):
             frame, source=source, sample_period_ns=geometry.sample_period_ns,
         )
         x_time = np.arange(frame.size) * geometry.sample_period_ns
+        self._update_adc_warning(frame)
         if self._display_mode == DisplayMode.RAW:
             self._raw_curve.setData(x_time / self._time_scale.ns_per_unit, frame)
         else:
@@ -2083,6 +2129,7 @@ class ScopeController(QWidget):
             self.status.setText(pending_status)
             self._waveform_pending_status = None
         x_time, y_voltage = data
+        self._update_adc_warning(y_voltage)
         self._accumulate_scope_distribution(
             y_voltage, source="Scope viewer (8 ns mean4)",
             sample_period_ns=self._VIEWER_POINT_PERIOD_NS,
@@ -2112,7 +2159,7 @@ class ScopeController(QWidget):
         self._raw_curve.cancelDrag()
         self._cancel_pretrigger_line_drag()
         if self._waveform_pending_status is not None:
-            self._raw_curve.setData([], [])
+            self._clear_waveform()
             self._waveform_pending_status = None
             self._update_waveform_drag_enabled()
         frame_samples = self._frame_samples_from_ui()
@@ -2150,6 +2197,7 @@ class ScopeController(QWidget):
                 log.exception("Scope ch%d: failed to disarm after viewer read", self._channel)
         frame_samples = self._frame_samples_from_ui()
         frame = raw_frame[: frame_samples // 4]
+        self._update_adc_warning(frame)
         self._accumulate_scope_distribution(
             frame, source="Scope viewer (8 ns mean4)",
             sample_period_ns=self._VIEWER_POINT_PERIOD_NS,
@@ -2230,6 +2278,7 @@ class ScopeController(QWidget):
         self._setup_distribution_plot()
         self._setup_spectrum_plot()
         self._setup_persistence_layer()
+        self._setup_signal_bounds()
         self._setup_raw_layer()
         self._setup_threshold_line()
         self._setup_pretrigger_line()
@@ -2247,8 +2296,43 @@ class ScopeController(QWidget):
         self._plot_item = layout.addPlot(viewBox=ModifierZoomViewBox())
         show_frame_axes(self._plot_item)
         self._plot_item.showGrid(x=True, y=True, alpha=0.2)
+        # Anchor in view pixels so a clipped trace stays flagged even outside
+        # the current zoom. The warning never changes the plot geometry.
+        self._adc_warning = pg.LabelItem(
+            parent=self._plot_item.getViewBox(), color=theme.colors().status_warning, bold=True
+        )
+        self._adc_warning.setZValue(100)
+        self._adc_warning.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._adc_warning.item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._adc_warning.anchor((0.5, 0), (0.5, 0.06))
+        self._adc_warning.hide()
+        self._adc_warning_text = ""
         layout.nextRow()
         self._time_axis_label = layout.addLabel("Time [ns]", col=1)
+
+    def _clear_waveform(self) -> None:
+        self._raw_curve.setData([], [])
+        self._update_adc_warning(None)
+
+    def _update_adc_warning(self, samples: np.ndarray | None, *, preview: bool = False) -> None:
+        text = ""
+        if samples is not None and samples.size:
+            low = samples.min() <= _ADC_LOW
+            high = samples.max() >= _ADC_HIGH
+            if low or high:
+                side = "both limits" if low and high else "lower limit" if low else "upper limit"
+                label = "Preview · ADC clipping risk" if preview else "ADC saturation"
+                text = f"{label} ({side})"
+        if text == self._adc_warning_text:
+            return
+        self._adc_warning_text = text
+        if text:
+            tint = theme.colors().status_warning_tint
+            self._adc_warning.setText(
+                f'<span style="background-color: {tint}">&nbsp; {text} &nbsp;</span>'
+            )
+            self._adc_warning.adjustSize()
+        self._adc_warning.setVisible(bool(text))
 
     def _setup_distribution_plot(self) -> None:
         distribution_view = HistogramViewBox()
@@ -2676,17 +2760,16 @@ class ScopeController(QWidget):
         if not isinstance(values, Mapping):
             return
 
-        def flag(value: object) -> bool:
-            return str(value).strip().lower() in ("1", "true", "yes", "on")
-
         appliers: dict[str, Callable[[object], None]] = {
             "window": lambda value: self._spectrum.set_window(str(value)),
             "averaging": lambda value: self._spectrum.set_averaging(str(value)),
             "average_count": lambda value: self._spectrum.set_average_count(int(str(value))),
             "unit": lambda value: setattr(self, "_spectrum_unit", SpectrumUnit(str(value))),
-            "log_frequency": lambda value: setattr(self, "_spectrum_log_frequency", flag(value)),
+            "log_frequency": lambda value: setattr(
+                self, "_spectrum_log_frequency", _setting_flag(value)
+            ),
             "mean4_compensation": lambda value: setattr(
-                self, "_spectrum_compensate", flag(value)
+                self, "_spectrum_compensate", _setting_flag(value)
             ),
         }
         for name, apply in appliers.items():
@@ -3016,6 +3099,26 @@ class ScopeController(QWidget):
         self._persistence_img.setImage(self._persistence_buffer, autoLevels=False, levels=(0, 1))
         self._persistence_img.setColorMap(theme.persistence_colormap())
         self._plot_item.addItem(self._persistence_img)
+        self._persistence_img.setZValue(-3)
+
+    def _setup_signal_bounds(self) -> None:
+        # Keep the outline above persistence but behind the trace and both drag handles.
+        self._signal_bounds = QGraphicsRectItem()
+        self._signal_bounds.setPen(
+            pg.mkPen(theme.colors().plot_foreground, width=1, cosmetic=True, dash=[7, 4])
+        )
+        self._signal_bounds.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._plot_item.addItem(self._signal_bounds, ignoreBounds=True)
+        self._signal_bounds.setZValue(-2)
+
+    def set_scope_signal_bounds_enabled(self, enabled: bool) -> None:
+        self._signal_bounds_enabled = enabled
+        if self._session_replay_active:
+            # Until the first recorded frame arrives, the box still has live dimensions.
+            _, frame = self._raw_curve.getData()
+            if frame is None or len(frame) == 0:
+                return
+        self._signal_bounds.setVisible(enabled)
 
     def _setup_raw_layer(self) -> None:
         self._raw_curve = DraggableScopeCurve(pen=pg.mkPen(theme.colors().scope_trace, width=1))
@@ -3035,7 +3138,6 @@ class ScopeController(QWidget):
             labelOpts={"color": self._THRESHOLD_MARKER_COLOR, "position": 0.98},
         )
         self._threshold_line.setBounds((int(spec.min_val), int(spec.max_val)))
-        self._threshold_line.setZValue(10)
         self._threshold_line.setToolTip("Drag to set the Scope trigger threshold")
         self._plot_item.addItem(self._threshold_line)
         self.ui.labelTriggerLevel.setStyleSheet(
@@ -3050,7 +3152,11 @@ class ScopeController(QWidget):
             pen=pg.mkPen(self._PRETRIGGER_MARKER_COLOR, width=1.5, style=Qt.PenStyle.DashLine),
             hoverPen=pg.mkPen("#7ea28a", width=2, style=Qt.PenStyle.DashLine),
             label="Pretrigger",
-            labelOpts={"color": self._PRETRIGGER_MARKER_COLOR, "position": 0.98},
+            labelOpts={
+                "color": self._PRETRIGGER_MARKER_COLOR,
+                "position": 0.98,
+                "anchors": [(0, 0), (1, 0)],  # Keep the text below the upper ADC limit.
+            },
         )
         self._pretrigger_line.setZValue(10)
         self._pretrigger_line.setToolTip("Drag to shift the Scope pretrigger position")
@@ -3059,12 +3165,23 @@ class ScopeController(QWidget):
             f"color: {self._PRETRIGGER_MARKER_COLOR};"
         )
 
+    def _fit_waveform_view(self) -> None:
+        view = self._plot_item.getViewBox()
+        view.setXRange(0, self._signal_bounds.rect().width(), padding=0)
+        view.setYRange(self._Y_MIN, self._Y_MAX, padding=0)
+
+    def _set_waveform_extent(self, duration_ns: int) -> float:
+        self._time_scale = time_axis_scale(duration_ns)
+        duration = self._time_scale.from_nanoseconds(duration_ns)
+        self._signal_bounds.setRect(0, _ADC_LOW, duration, _ADC_HIGH - _ADC_LOW)
+        self._signal_bounds.setVisible(self._signal_bounds_enabled)
+        self._fit_waveform_view()
+        return duration
+
     def _update_axis_ranges(self) -> None:
         frame_samples = self._frame_samples_from_ui()
-        duration_ns = self.ui.spinFrameSamples.value()
-        self._time_scale = time_axis_scale(duration_ns)
+        duration = self._set_waveform_extent(self.ui.spinFrameSamples.value())
         self._sync_pretrigger_line_from_widget()
-        duration = self._time_scale.from_nanoseconds(duration_ns)
         self._time_axis_label.setText(
             f"Time [{self._time_scale.unit}]  "
             f"({self._SAMPLE_PERIOD_NS} ns/ADC sample; "
@@ -3079,9 +3196,6 @@ class ScopeController(QWidget):
                 / self._time_scale.ns_per_unit
             )
             self._raw_curve.setData(plotted_time, plotted_frame)
-        vb = self._plot_item.getViewBox()
-        vb.setXRange(0, duration, padding=0)
-        vb.setYRange(self._Y_MIN, self._Y_MAX, padding=0)
         self._persistence_img.setRect(
             QRectF(0, self._Y_MIN, duration, self._Y_MAX - self._Y_MIN)
         )

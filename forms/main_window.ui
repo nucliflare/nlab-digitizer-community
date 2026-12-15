@@ -176,6 +176,7 @@
      <addaction name="actionDifferentialHistogram"/>
      <addaction name="actionLogY"/>
      <addaction name="separator"/>
+     <addaction name="actionScopeSignalBounds"/>
      <addaction name="actionScopeDistribution"/>
      <addaction name="actionClearScopeDistribution"/>
      <addaction name="actionScopeSpectrum"/>
@@ -225,6 +226,12 @@
    <property name="checkable"><bool>true</bool></property>
    <property name="text"><string>Differential MCA Histogram</string></property>
    <property name="toolTip"><string>Display only counts added since the previous rendered MCA histogram</string></property>
+  </action>
+  <action name="actionScopeSignalBounds">
+   <property name="checkable"><bool>true</bool></property>
+   <property name="checked"><bool>true</bool></property>
+   <property name="text"><string>Scope Signal Bounds</string></property>
+   <property name="toolTip"><string>Outline the ADC limits and frame duration on every Scope plot</string></property>
   </action>
   <action name="actionScopeDistribution">
    <property name="checkable"><bool>true</bool></property>

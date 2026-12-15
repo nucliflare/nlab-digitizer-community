@@ -357,11 +357,19 @@ def test_general_settings_read_first_channel_and_apply_to_every_channel() -> Non
         "scope_persistence": 750,
         "scope_refresh_rate_hz": 20,
         "mca_refresh_rate_hz": 8,
+        "coincidence_filter_zero_zc_offset": False,
+        "coincidence_fit_y0": True,
         "psu_refresh_interval_ms": 500,
         "psu_plot_time_range_s": 120,
     }
 
+    controller._coincidence_controller = Mock()
+    settings["coincidence_filter_zero_zc_offset"] = True
+    settings["coincidence_fit_y0"] = False
     controller.apply_general_configuration_settings(settings)
+    controller._coincidence_controller.set_filter_zero_zc_offset.assert_called_once_with(True)
+    controller._coincidence_controller.set_fit_y0.assert_called_once_with(False)
+    assert controller.general_configuration_settings()["coincidence_filter_zero_zc_offset"] is True
 
     for scope in (scope0, scope1):
         scope.apply_configuration_settings.assert_called_once_with(
@@ -647,6 +655,8 @@ def test_coincidence_pair_never_crosses_digitizer_boundary(
         mca[1:3],
         d2_global,
         channel_labels=["D2:CH0", "D2:CH1"],
+        filter_zero_zc_offset=False,
+        fit_y0=True,
     )
     assert "Cross-digitizer coincidence is disabled" in tab.setToolTip.call_args.args[0]
 
@@ -727,8 +737,12 @@ def test_coincidence_digitizer_selector_switches_same_board_pairs(
         controller._coincidence_selector_row
     )
 
+    controller._coincidence_filter_zero_zc_offset = True
+    controller._coincidence_fit_y0 = False
     selector.setCurrentIndex(1)
 
+    assert factory.call_args.kwargs["filter_zero_zc_offset"] is True
+    assert factory.call_args.kwargs["fit_y0"] is False
     assert controller._coincidence_controller is second
     assert controller._coincidence_channels == (2, 3)
     assert controller._selected_coincidence_digitizer == 1

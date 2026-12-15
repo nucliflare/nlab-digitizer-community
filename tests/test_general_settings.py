@@ -92,6 +92,8 @@ def test_general_settings_describes_complete_configuration_snapshot(
         "dma_save_folder": "captures",
         "mca_dma_output_mode": "hdf5",
         "timestamp_chosen_names": False,
+        "coincidence_filter_zero_zc_offset": False,
+        "coincidence_fit_y0": True,
     }
 
 
@@ -104,6 +106,7 @@ def test_general_settings_lists_each_group_as_a_category(qtbot: QtBot) -> None:
         "Scope display",
         "Acquisition and monitoring",
         "Acquisition files",
+        "Coincidence",
         "Configuration persistence",
     ]
     assert dialog.pages.count() == len(dialog.categories)
@@ -113,6 +116,7 @@ def test_general_settings_lists_each_group_as_a_category(qtbot: QtBot) -> None:
         "Scope display": dialog.scope_refresh,
         "Acquisition and monitoring": dialog.psu_history,
         "Acquisition files": dialog.mca_output,
+        "Coincidence": dialog.filter_zero_zc_offset,
         "Configuration persistence": dialog.auto_configuration,
     }
     for row, name in enumerate(dialog.categories):
@@ -121,6 +125,26 @@ def test_general_settings_lists_each_group_as_a_category(qtbot: QtBot) -> None:
         assert groups[0].isAncestorOf(owners[name])
     assert dialog.category_list.currentRow() == 0
     assert dialog.pages.currentIndex() == 0
+
+
+def test_coincidence_filter_is_editable_in_its_own_category(qtbot: QtBot) -> None:
+    dialog = GeneralSettingsDialog("192.0.2.10", {"coincidence_filter_zero_zc_offset": True})
+    qtbot.addWidget(dialog)
+    dialog.show_category("Coincidence")
+    checkbox = dialog.filter_zero_zc_offset
+    assert checkbox.text() == "Filter out events without ZC correction"
+    assert checkbox.isChecked()
+    assert resolve_context(checkbox).topic == "coincidence-timing"
+    checkbox.click()
+    assert dialog.settings["coincidence_filter_zero_zc_offset"] is False
+
+    assert dialog.pages.currentWidget().isAncestorOf(dialog.fit_y0)
+    assert dialog.fit_y0.isChecked()
+    assert resolve_context(dialog.fit_y0).topic == "coincidence-timing"
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    qtbot.mouseClick(dialog.fit_y0, Qt.MouseButton.LeftButton)
+    assert dialog.settings["coincidence_fit_y0"] is False
 
 
 def test_choosing_a_category_shows_its_page(qtbot: QtBot) -> None:
@@ -287,11 +311,15 @@ def test_app_applies_general_settings_to_controllers_and_global_options(
         "dma_save_folder": "captures",
         "mca_dma_output_mode": "root",
         "timestamp_chosen_names": True,
+        "coincidence_filter_zero_zc_offset": True,
+        "coincidence_fit_y0": False,
     }
 
     MainAppWindow._apply_general_settings(window, values)
 
     controller.apply_general_configuration_settings.assert_called_once_with(values)
+    assert stored["general/coincidence_filter_zero_zc_offset"] == 1
+    assert stored["general/coincidence_fit_y0"] == 0
     controller.refresh_dma_output_settings.assert_called_once_with()
     assert stored["dma/save_folder"] == "captures"
     assert stored["dma/mca_output_mode"] == "root"

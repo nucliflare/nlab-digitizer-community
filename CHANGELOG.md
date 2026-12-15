@@ -13,9 +13,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Timed Scope and MCA list-mode diagnostics compare throughput with and
   without live rendering. The MCA tool can verify a recording after STOP.
+- **Fit Gaussian Y0 offset** in **Settings → General Settings → Coincidence**
+  lets you fit a constant background (default) or fix it at zero. Switching
+  refits the existing CFD timing peak without clearing counts.
+- **Settings → General Settings → Coincidence** adds an optional zero-offset
+  filter for CFD fine timing. The footer shows how many events the filter
+  skipped on each channel. Raw list-mode files retain all events.
+- Press **L** over a plot in **Coincidence → Timing and spectra** to toggle
+  logarithmic counts independently for each histogram during capture or replay.
+- Scope can move the trigger threshold with a vertical waveform drag. The plot
+  warns about clipping in the preview and saturation in displayed samples.
+  **View → Scope Signal Bounds** toggles a dashed outline of the ADC limits
+  and frame duration across all live and replay Scope plots.
 
 ### Changed
 
+- Coincidence batches ordinary AND matching and publishes live results at up
+  to 10 Hz. The energy matrix is drawn on demand. STOP publishes all drained
+  counts, including the final partial display interval.
+- During list-mode DMA, hidden MCA histograms refresh at most once a second
+  unless a session is recording. Statistics and completion polling continue.
+- Opening a session from the GUI verifies files and prepares MCA spectra in
+  the background with progress and cancellation.
 - The MCA list-mode reader reuses immutable frames for binary recording and
   preview delivery. Live PSD, HDF5 and ROOT combine packed event batches with
   fewer copies. File layouts, queue limits and drop accounting are unchanged.
@@ -27,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Vertical Scope drags no longer move the baseline about twice as far as
+  the preview on the tested board. Scope keeps the measured DAC sensitivity
+  even when Auto Setup cannot find a pulse.
 - Coincidence no longer counts the two initial list-mode START records as
   a pair at zero delay. The correction applies to live data and replay.
   Original records are preserved in all capture formats.

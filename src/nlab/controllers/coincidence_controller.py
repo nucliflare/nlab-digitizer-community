@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from enum import StrEnum
@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QShowEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -59,10 +59,16 @@ from nlab.hardware.digitizer.mca_capture import McaDmaOutputMode
 from nlab.utils.recording_paths import measurement_folder
 from nlab.utils.settings_io import write_configuration
 from nlab.views import theme
+from nlab.views.app_events import application_event_hub
 from nlab.views.energy_axis import CalibratedEnergyAxis
 from nlab.views.image_display import transparent_sparse_bins
 from nlab.views.panel_status import PanelStatus
-from nlab.views.plot_viewbox import ModifierZoomViewBox, show_frame_axes
+from nlab.views.plot_viewbox import (
+    ModifierZoomViewBox,
+    NLabPlotWidget,
+    is_histogram_log_shortcut,
+    show_frame_axes,
+)
 from nlab.views.responsive_layout import scroll_column
 from nlab.workers.coincidence_worker import CoincidenceAnalysisThread
 
@@ -115,6 +121,8 @@ class CoincidenceController(QWidget):
         parent: QWidget | None = None,
         *,
         channel_labels: list[str] | None = None,
+        filter_zero_zc_offset: bool = False,
+        fit_y0: bool = True,
     ) -> None:
         super().__init__(parent)
         if len(devices) < 2 or len(mca_views) < 2:
@@ -142,6 +150,9 @@ class CoincidenceController(QWidget):
         self._prior_ext: tuple[bool, bool] | None = None
         self._prior_source: int | None = None
         self._prior_dma_check: tuple[bool, bool] | None = None
+        self._filter_zero_zc_offset = filter_zero_zc_offset
+        self._fit_y0 = fit_y0
+        self._deferred_fit_y0: bool | None = None
         self._current_settings = CoincidenceSettings()
         # Settings the measurement's analysis used; the controls may change later.
         self._run_settings = CoincidenceSettings()
@@ -160,11 +171,13 @@ class CoincidenceController(QWidget):
         self._analysis_epochs: list[dict[str, object]] = []
         self._firmware_identity_snapshot: list[dict[str, object]] = []
         self._matrix_exports: list[str] = []
+        self._timing_pending = False
+        self._matrix_pending = False
         self._build_ui()
         self._connect_signals()
         self._display_timer = QTimer(self)
         self._display_timer.setInterval(100)
-        self._display_timer.timeout.connect(self._render)
+        self._display_timer.timeout.connect(self._render_tick)
         self._display_timer.start()
         self._arm_timer = QTimer(self)
         self._arm_timer.setSingleShot(True)
@@ -177,6 +190,18 @@ class CoincidenceController(QWidget):
         self.refresh_dma_output_settings()
         self._update_rule()
         self._render_roi_labels()
+        hub = application_event_hub()
+        if hub is not None:
+            hub.register(self, self._handle_log_shortcut, events=(QEvent.Type.KeyPress,))
+
+    def _handle_log_shortcut(self, _watched: QObject, event: QEvent) -> bool:
+        if not is_histogram_log_shortcut(event) or not self.isVisible():
+            return False
+        for plot in self._count_plots:
+            if plot.isVisible() and plot.underMouse():
+                plot.set_count_log_y(not plot.getAxis("left").logMode)
+                return True
+        return False
 
     def _build_ui(self) -> None:
         root = QHBoxLayout(self)
@@ -343,8 +368,12 @@ class CoincidenceController(QWidget):
             self._add_roi_region(self.energy_plot0),
             self._add_roi_region(self.energy_plot1),
         )
-        for plot in (self.delay_plot, self.energy_plot0, self.energy_plot1):
+        self._count_plots = (self.delay_plot, self.energy_plot0, self.energy_plot1)
+        for plot in self._count_plots:
+            plot.configure_count_axis()
+            plot.setToolTip("Hover here and press L to toggle logarithmic counts.")
             plot_layout.addWidget(plot, 1)
+        self.delay_plot.getPlotItem().ctrl.logYCheck.toggled.connect(self._draw_timing_curve)
         self.counts_label = QLabel("Pairs: 0  •  CH0: 0  •  CH1: 0")
         self.counts_label.setWordWrap(True)
         plot_layout.addWidget(self.counts_label)
@@ -470,8 +499,8 @@ class CoincidenceController(QWidget):
             widget.show()
 
     @staticmethod
-    def _plot(title: str, axis: str, unit: str | None, color: str) -> tuple[Any, Any]:
-        plot = pg.PlotWidget(viewBox=ModifierZoomViewBox())
+    def _plot(title: str, axis: str, unit: str | None, color: str) -> tuple[NLabPlotWidget, Any]:
+        plot = NLabPlotWidget(count_axis=True)
         plot.setBackground(theme.colors().plot_background)
         plot.setTitle(title)
         plot.setLabel("left", "Counts")
@@ -539,6 +568,8 @@ class CoincidenceController(QWidget):
         return result
 
     def _clear_matrix(self, message: str) -> None:
+        self._timing_pending = False
+        self._matrix_pending = False
         self.matrix_image.clear()
         self.matrix_projection0_curve.setData([], [])
         self.matrix_projection1_curve.setData([], [])
@@ -710,6 +741,7 @@ class CoincidenceController(QWidget):
         self.random_sidebands.toggled.connect(self._analysis_settings_changed)
         self.random_sidebands.toggled.connect(self.random_gap.setEnabled)
         self.random_gap.valueChanged.connect(self._analysis_settings_changed)
+        self.result_tabs.currentChanged.connect(self._result_tab_changed)
         self.matrix_mode.currentIndexChanged.connect(self._render_matrix)
         self.matrix_scale.currentIndexChanged.connect(self._render_matrix)
         self.matrix_gate_ch0.sigRegionChanged.connect(self._render_matrix)
@@ -772,6 +804,49 @@ class CoincidenceController(QWidget):
         self.result_tabs.setTabEnabled(self._matrix_tab_index, pair_mode)
         self._analysis_settings_changed()
 
+    def set_filter_zero_zc_offset(self, enabled: bool) -> None:
+        """Apply the global CFD cut without disturbing held results or replay."""
+        if enabled == self._filter_zero_zc_offset:
+            return
+        self._filter_zero_zc_offset = enabled
+        if self._is_live and self._run_settings.fine_timing:
+            self._analysis_settings_changed()
+
+    def set_fit_y0(self, enabled: bool) -> None:
+        """Refit the existing CFD histogram without starting a new analysis interval."""
+        if self._state is CoincidenceState.STOPPING:
+            # Let the worker publish the final fit using the model at STOP.
+            self._deferred_fit_y0 = enabled
+            return
+        if enabled == self._fit_y0:
+            return
+        self._fit_y0 = enabled
+        analysis = self._analysis
+        settings = self._run_settings
+        if (
+            analysis is None
+            or self._session_replay_analyzer is not None
+            or self._held_replay is not None
+            or not settings.fine_timing
+            or settings.operator != "AND"
+            or settings.not_ch0
+            or settings.not_ch1
+        ):
+            return
+        updated = replace(settings, fit_y0=enabled)
+        if self._is_live:
+            self._run_settings = updated
+            # This model applies to all counts accumulated in the same interval.
+            self._analysis_epochs[-1]["settings"] = self._describe(updated)
+        elif replace(self._current_settings, fit_y0=enabled) != updated:
+            # Other controls have already cleared the previous measurement.
+            return
+        self._current_settings = updated
+        analysis.request_fit_y0(enabled)
+        self._display_timing_fit(None, updated)
+        if not self._is_live:
+            QThreadPool.globalInstance().start(analysis.refit_drained)
+
     def _settings(self) -> CoincidenceSettings:
         low = self.low.value()
         high = self.high.value()
@@ -799,6 +874,8 @@ class CoincidenceController(QWidget):
             energy_bin_ch0=self._mca_views[0].coincidence_energy_bin,
             energy_bin_ch1=self._mca_views[1].coincidence_energy_bin,
             fine_timing=fine_timing,
+            filter_zero_zc_offset=fine_timing and self._filter_zero_zc_offset,
+            fit_y0=self._fit_y0,
             random_sidebands=self.random_sidebands.isChecked(),
             random_sideband_gap_q=_ns_to_q(self.random_gap.value(), ROUND_HALF_UP),
             record_schema=VDPP_ZC_CALC_SCHEMA,
@@ -869,7 +946,7 @@ class CoincidenceController(QWidget):
             )
             self._analysis.request_settings(settings)
             self.status.setText(
-                "Analysis reset for updated ROI, rule, or timing window; raw recording continues."
+                "Analysis reset for updated coincidence settings. Raw recording continues."
             )
         self.delay_curve.setData([], [])
         self.delay_fit_curve.setData([], [])
@@ -983,6 +1060,8 @@ class CoincidenceController(QWidget):
             "channel_delay_operation": "raw_delta_ch1_minus_ch0 - channel_delay",
             "timing_source": settings.record_schema if settings.fine_timing else "coarse",
             "delta_t_bin_ns": settings.bin_width_ns,
+            "filter_zero_zc_offset": settings.fine_timing and settings.filter_zero_zc_offset,
+            "fit_y0": settings.fit_y0,
             "cfd_correction": (
                 "8ns*timestamp + 2ns*(uint8(zc_offset) + int16(fine_raw)/16384)"
                 if settings.fine_timing
@@ -1062,6 +1141,8 @@ class CoincidenceController(QWidget):
                 else "Gaussian core fit requires CFD fine timing."
             )
             self._state = CoincidenceState.ARMING
+            for plot in self._count_plots:
+                plot.set_live_counts(True)
             self.session_state.emit(
                 "started",
                 {
@@ -1252,7 +1333,15 @@ class CoincidenceController(QWidget):
         # rebuild it from controls or views that have changed since.
         self._finished_manifest = manifest
         self._state = CoincidenceState.IDLE
+        for plot in self._count_plots:
+            plot.set_live_counts(False)
+        self._timing_pending = True
+        # Always hold the drained result, even if STOP happened on another tab.
+        self._render()
         self._buffers = None
+        if self._deferred_fit_y0 is not None:
+            self.set_fit_y0(self._deferred_fit_y0)
+            self._deferred_fit_y0 = None
         self.btnStart.setChecked(False)
         self.btnStart.setEnabled(not self._replay_hardware_interlocked)
         self.btnStop.setChecked(True)
@@ -1271,6 +1360,55 @@ class CoincidenceController(QWidget):
             },
         )
 
+    @staticmethod
+    def _zc_filter_counts(
+        snapshot: CoincidenceSnapshot, settings: CoincidenceSettings,
+    ) -> str:
+        if not (settings.fine_timing and settings.filter_zero_zc_offset):
+            return ""
+        ch0, ch1 = snapshot.zero_offset_rejected
+        return f"ZC offset 0 skipped (CH0/CH1): {ch0:,}/{ch1:,}  •  "
+
+    def _render_tick(self) -> None:
+        if self.isVisible() and self.result_tabs.currentIndex() != self._matrix_tab_index:
+            self._render()
+            return
+        analysis = self._analysis
+        if analysis is None:
+            return
+        snapshot, error = analysis.result()
+        if error is not None and self._is_live:
+            self._begin_stop(error)
+        # Keep the held result, exports and fit current on hidden pages too.
+        fit = analysis.timing_fit()
+        if snapshot is not self._last_rendered_snapshot or fit is not self._timing_fit:
+            if fit is not self._timing_fit:
+                self._display_timing_fit(fit, self._current_settings)
+            self._last_rendered_snapshot = snapshot
+            self._held_replay = None
+            self._timing_pending = True
+            self._matrix_pending = True
+        if self.isVisible() and self._matrix_pending:
+            self._result_tab_changed(self.result_tabs.currentIndex())
+
+    def _result_tab_changed(self, index: int) -> None:
+        if index == self._matrix_tab_index and self._matrix_pending:
+            self._render_matrix()
+            self._matrix_pending = False
+
+    def _draw_spectra(self, snapshot: CoincidenceSnapshot) -> None:
+        for curve, values in (
+            (self.energy_curve0, snapshot.energy_ch0),
+            (self.energy_curve1, snapshot.energy_ch1),
+        ):
+            # A step curve only needs edges where the count changes. Keep
+            # original bin coordinates and all counts in the export snapshot.
+            edges = np.r_[0, np.flatnonzero(values[1:] != values[:-1]) + 1, len(values)]
+            curve.setData(edges, values[edges[:-1]])
+        self._matrix_pending = self.result_tabs.currentIndex() != self._matrix_tab_index
+        if not self._matrix_pending:
+            self._render_matrix(snapshot)
+
     def _render(self) -> None:
         analysis = self._analysis
         if analysis is None:
@@ -1279,8 +1417,13 @@ class CoincidenceController(QWidget):
         timing_fit = analysis.timing_fit()
         if error is not None and self._is_live:
             self._begin_stop(error)
-        if snapshot is self._last_rendered_snapshot and timing_fit is self._timing_fit:
+        if (
+            not self._timing_pending
+            and snapshot is self._last_rendered_snapshot
+            and timing_fit is self._timing_fit
+        ):
             return
+        self._timing_pending = False
         try:
             settings = self._settings()
         except ValueError:
@@ -1305,13 +1448,12 @@ class CoincidenceController(QWidget):
                 self.delay_curve.setData(edges, snapshot.rate_counts)
             else:
                 self.delay_curve.setData([], [])
-        self.energy_curve0.setData(np.arange(16_385), snapshot.energy_ch0)
-        self.energy_curve1.setData(np.arange(16_385), snapshot.energy_ch1)
-        self._render_matrix(snapshot)
+        self._draw_spectra(snapshot)
         completeness = "Live provisional" if self._is_live else "Drained"
         self.counts_label.setText(
             f"Random sideband pairs: {snapshot.random_pairs:,} | "
             f"{completeness}  •  Pairs: {snapshot.pairs:,}  •  "
+            f"{self._zc_filter_counts(snapshot, self._run_settings)}"
             f"CH0 participants: {snapshot.accepted_ch0:,}  •  "
             f"CH1 participants: {snapshot.accepted_ch1:,}  •  Multi-partner anchors: "
             f"{snapshot.ambiguous:,}  •  "
@@ -1357,17 +1499,16 @@ class CoincidenceController(QWidget):
                 self.delay_curve.setData(edges, snapshot.rate_counts)
             else:
                 self.delay_curve.setData([], [])
-        self.energy_curve0.setData(np.arange(16_385), snapshot.energy_ch0)
-        self.energy_curve1.setData(np.arange(16_385), snapshot.energy_ch1)
         analyzer = self._session_replay_analyzer
         self._hold_replay_snapshot(
             snapshot,
             analyzer.settings if analyzer is not None else settings,
             self._timing_fit,
         )
-        self._render_matrix(snapshot)
+        self._draw_spectra(snapshot)
         self.counts_label.setText(
             f"Session replay | pairs: {snapshot.pairs:,} | "
+            f"{self._zc_filter_counts(snapshot, settings)}"
             f"random pairs: {snapshot.random_pairs:,} | "
             f"CH0 participants: {snapshot.accepted_ch0:,} | "
             f"CH1 participants: {snapshot.accepted_ch1:,} | "
@@ -1488,6 +1629,19 @@ class CoincidenceController(QWidget):
         fit = fit_coincidence_peak(snapshot.delay_counts, settings)
         self._display_timing_fit(fit, settings)
 
+    def _draw_timing_curve(self) -> None:
+        fit = self._timing_fit
+        if fit is None:
+            return
+        # Sample the existing fit finely enough to show a sub-bin core.
+        x = fit.envelope_delays()
+        y = fit.envelope(x)
+        if self.delay_plot.getAxis("left").logMode:
+            # Tiny Gaussian tails can stretch auto-range over hundreds of decades.
+            visible = y >= 0.5
+            x, y = x[visible], y[visible]
+        self.delay_fit_curve.setData(x, y)
+
     def _display_timing_fit(
         self, fit: CoincidencePeakFit | None, settings: CoincidenceSettings,
     ) -> None:
@@ -1502,10 +1656,7 @@ class CoincidenceController(QWidget):
             )
             return
 
-        # Gaussian envelope sampled finely around the core, so a peak narrower
-        # than a 62.5 ps bin still shows its shape.
-        x = fit.envelope_delays()
-        self.delay_fit_curve.setData(x, fit.envelope(x))
+        self._draw_timing_curve()
         completeness = "Live provisional" if self._is_live else "Drained"
         quality = "non-Gaussian/poor fit" if fit.reduced_chi_square > 3.0 else "Gaussian-core fit"
         if fit.width_resolved:
@@ -1517,9 +1668,12 @@ class CoincidenceController(QWidget):
                 f"FWHM < {fit.fwhm_upper_limit_ns * 1_000:.0f} ps (narrower than the "
                 f"{fit.bin_width_ns * 1_000:.1f} ps bins resolve)"
             )
+        background = (
+            f"Y0 = {fit.background_per_bin:.3g} counts/bin" if settings.fit_y0 else "Y0 fixed at 0"
+        )
         self.timing_fit_label.setText(
-            f"{completeness} {quality}: center {fit.center_ns:+.3f} ns; {width}; "
-            f"fitted signal {fit.signal_counts:.0f} counts; "
+            f"{completeness} {quality} • center {fit.center_ns:+.3f} ns • {width} • "
+            f"fitted signal {fit.signal_counts:.0f} counts • {background} • "
             f"χ²ν={fit.reduced_chi_square:.2f}."
         )
 
@@ -1538,6 +1692,7 @@ class CoincidenceController(QWidget):
             "matrix_random_gap_ns": self.random_gap.value(),
             "matrix_display_mode": self.matrix_mode.currentData(),
             "matrix_scale": self.matrix_scale.currentData(),
+            "histogram_log_y": [plot.getAxis("left").logMode for plot in self._count_plots],
             "matrix_projection_gates": {
                 "ch0": list(self.matrix_gate_ch0.getRegion()),
                 "ch1": list(self.matrix_gate_ch1.getRegion()),
@@ -1590,6 +1745,10 @@ class CoincidenceController(QWidget):
         matrix_mode = self.matrix_mode.findData(str(settings.get("matrix_display_mode", "prompt")))
         if matrix_mode >= 0:
             self.matrix_mode.setCurrentIndex(matrix_mode)
+        log_y = settings.get("histogram_log_y")
+        if isinstance(log_y, list) and len(log_y) == len(self._count_plots):
+            for plot, enabled in zip(self._count_plots, log_y, strict=True):
+                plot.set_count_log_y(bool(enabled))
         matrix_scale = self.matrix_scale.findData(str(settings.get("matrix_scale", "linear")))
         if matrix_scale >= 0:
             self.matrix_scale.setCurrentIndex(matrix_scale)
@@ -1602,6 +1761,9 @@ class CoincidenceController(QWidget):
 
     def request_shutdown(self) -> None:
         """Gate off both producers before main-window worker teardown."""
+        hub = application_event_hub()
+        if hub is not None:
+            hub.unregister(self)
         self._arm_timer.stop()
         self._finish_timer.stop()
         self._display_timer.stop()

@@ -1,6 +1,7 @@
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from nlab.workers.mca_worker import MCAWorker
 
@@ -59,6 +60,43 @@ def test_connection_reset_during_status_read_stops_readback() -> None:
     assert "connection reset" in errors[0]
     assert readbacks == []
     finished.assert_called_once_with()
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_hidden_dma_reads_counters_and_final_spectrum(monkeypatch, manual):
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    monkeypatch.setattr("nlab.workers.mca_worker.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    mca = Mock()
+    mca.acquire_spectrum.side_effect = [np.array([n]) for n in (1, 2, 3)]
+    mca.statistics = Mock(**{"get_pulse_deadtime_ms.return_value": 0.0})
+    for name in (
+        "count_rate", "events_lost", "elapsed_time", "pulse_overrange", "pulse_pileup",
+        "energy_overrange", "energy_estimation_error", "throughput_error",
+    ):
+        getattr(mca.statistics, "get_" + name).return_value = 0
+    mca.get_measurement_in_progress.side_effect = [True, True, True, False]
+    worker = MCAWorker(mca)
+    worker.read_debug_waveforms = False
+    worker.throttle_histogram = True
+    full, stats = [], []
+    worker.readback.connect(full.append)
+    worker.statistics_only.connect(stats.append)
+    completed = Mock()
+    worker.measurement_done.connect(completed)
+    for clock[0] in (0.0, 0.2, 1.0):
+        worker._tick()
+    clock[0] = 1.2
+    if manual:
+        worker.request_final_readback.emit()
+    else:
+        worker._tick()
+    assert completed.call_count == int(not manual)
+    assert [int(r.histogram[0]) for r in full] == [1, 2, 3]
+    assert len(stats) == 1 and not stats[0].histogram.size
+    assert mca.statistics.get_throughput_error.call_count == 4
+    assert worker._finished
 
 
 def test_debug_waveforms_are_read_only_while_wanted() -> None:

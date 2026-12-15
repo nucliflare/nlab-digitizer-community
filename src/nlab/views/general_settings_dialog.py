@@ -250,6 +250,40 @@ class GeneralSettingsDialog(QDialog):
         files_form.addRow("MCA output:", self.mca_output)
         files_form.addRow("File names:", self.timestamp_chosen_names)
 
+        coincidence_group = QGroupBox("Coincidence")
+        coincidence_form = QFormLayout(coincidence_group)
+        self.filter_zero_zc_offset = QCheckBox("Filter out events without ZC correction")
+        self.filter_zero_zc_offset.setChecked(
+            bool(values.get("coincidence_filter_zero_zc_offset", False))
+        )
+        self.filter_zero_zc_offset.setToolTip(
+            "Skip CFD events with zc_offset = 0 on either channel before pairing. "
+            "A zero interpolation fraction alone is accepted."
+        )
+        coincidence_form.addRow(self.filter_zero_zc_offset)
+        filter_note = QLabel(
+            "In CFD fine mode, skip events with zc_offset = 0 on either channel. "
+            "Changing this setting resets the live CFD analysis. Coarse timing "
+            "and raw list-mode recordings stay unchanged."
+        )
+        filter_note.setWordWrap(True)
+        coincidence_form.addRow(filter_note)
+
+        self.fit_y0 = QCheckBox("Fit Gaussian Y0 offset")
+        self.fit_y0.setChecked(bool(values.get("coincidence_fit_y0", True)))
+        self.fit_y0.setToolTip(
+            "Estimate a constant background in counts per bin for the CFD timing peak. "
+            "Uncheck to fix the background at zero."
+        )
+        coincidence_form.addRow(self.fit_y0)
+        coincidence_form.setAlignment(self.fit_y0, Qt.AlignmentFlag.AlignLeft)
+        fit_note = QLabel(
+            "Uncheck to fix the Gaussian background at zero. Changing this setting "
+            "refits the timing peak without clearing the histogram."
+        )
+        fit_note.setWordWrap(True)
+        coincidence_form.addRow(fit_note)
+
         configuration_group = QGroupBox("Configuration persistence")
         configuration_form = QFormLayout(configuration_group)
 
@@ -293,6 +327,7 @@ class GeneralSettingsDialog(QDialog):
             scope_group,
             acquisition_group,
             files_group,
+            coincidence_group,
             configuration_group,
         ):
             self._add_page(group)
@@ -379,6 +414,8 @@ class GeneralSettingsDialog(QDialog):
             "dma_save_folder": self.dma_folder.text().strip() or "measurements",
             "mca_dma_output_mode": str(self.mca_output.currentData()),
             "timestamp_chosen_names": self.timestamp_chosen_names.isChecked(),
+            "coincidence_filter_zero_zc_offset": self.filter_zero_zc_offset.isChecked(),
+            "coincidence_fit_y0": self.fit_y0.isChecked(),
         }
 
     def _browse_dma_folder(self) -> None:

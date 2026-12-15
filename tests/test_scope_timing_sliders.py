@@ -3,6 +3,7 @@
 from unittest.mock import Mock
 
 import pytest
+from PySide6.QtCore import Qt
 
 from nlab.controllers.scope_controller import ScopeController
 from nlab.hardware.digitizer.current_monitor import ScopeCurrentAccumulator
@@ -192,16 +193,52 @@ def test_reloaded_frame_length_refits_the_plot(scope):
     assert scope._time_scale.unit == "\N{MICRO SIGN}s"
     assert _plotted_time_range(scope) == pytest.approx([0, 2.048])  # 1024-sample default
 
+    bounds = scope._signal_bounds
+    assert bounds.rect().getRect() == pytest.approx((0, -32_768, 2.048, 65_520))
+    assert bounds.acceptedMouseButtons() == Qt.MouseButton.NoButton
+
     scope._scope.set_frame_samples(124)  # 248 ns, e.g. from a saved configuration
     scope.reload_hardware_state()
 
     assert scope.ui.spinFrameSamples.value() == 248
     assert scope._time_scale.unit == "ns"
     assert _plotted_time_range(scope) == pytest.approx([0, 248])
+    assert bounds.rect().getRect() == pytest.approx((0, -32_768, 248, 65_520))
+    # Zooming out reveals the box without changing its extent in data coordinates.
+    scope._plot_item.setXRange(-20, 300, padding=0)
+    scope._plot_item.setYRange(-40_000, 40_000, padding=0)
+    assert bounds.rect().getRect() == pytest.approx((0, -32_768, 248, 65_520))
     # One persistence column per 8 ns viewer point, spread over the same range.
     assert scope._persistence_buffer.shape[0] == 31
     image = scope._persistence_img
     assert image.mapRectToParent(image.boundingRect()).width() == pytest.approx(248)
+
+
+def test_scope_signal_bounds_view_setting(qtbot, isolated_qsettings):
+    from nlab.app import MainAppWindow
+
+    window = MainAppWindow(channels=2, offline=True)
+    qtbot.addWidget(window)
+    action = window.ui.actionScopeSignalBounds
+    scopes = window._controller._scope_controllers
+    assert action in window.ui.menuView.actions() and action.isChecked()
+    assert len(scopes) == 2 and all(s._signal_bounds.isVisible() for s in scopes)
+
+    scopes[0]._plot_item.setXRange(0.5, 1, padding=0)
+    action.trigger()
+    assert _plotted_time_range(scopes[0]) == pytest.approx([0.5, 1])
+    assert not any(s._signal_bounds.isVisible() for s in scopes)
+    saved = window.configuration_settings()
+    assert saved["scope_signal_bounds"] is False
+    window._save_developer_settings()
+
+    action.trigger()
+    assert all(s._signal_bounds.isVisible() for s in scopes)
+    window._restore_developer_settings()
+    window._apply_view_state()
+    assert not action.isChecked() and not any(s._signal_bounds.isVisible() for s in scopes)
+    window.apply_configuration_settings({"scope_signal_bounds": True})
+    assert all(s._signal_bounds.isVisible() for s in scopes)
 
 
 def test_loading_settings_fits_the_scope_plot_to_the_loaded_frame(

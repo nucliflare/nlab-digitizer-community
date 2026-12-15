@@ -16,7 +16,7 @@ import platform
 import queue
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -171,11 +171,13 @@ def _json_value(value: object) -> object:
     return repr(value)
 
 
-def _sha256(path: Path) -> str:
+def _sha256(path: Path, progress: Callable[[int], None] | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
+            if progress is not None:
+                progress(stream.tell())
     return digest.hexdigest()
 
 

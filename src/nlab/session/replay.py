@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import heapq
 import json
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, replace
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,7 +28,12 @@ from nlab.session.recorder import SESSION_FORMAT, SESSION_FORMAT_VERSION, SESSIO
 from nlab.workers.current_monitor_worker import CurrentSample
 from nlab.workers.mca_worker import MCAReadback
 
+ReplayProgress = Callable[[str, int, int], None]
 ScopeReplaySource = Literal["viewer", "dma"]
+
+
+def _hash_progress(progress: ReplayProgress, name: str, size: int, read: int) -> None:
+    progress(f"Verifying {name}", read, size)
 
 
 @dataclass(frozen=True)
@@ -180,7 +186,9 @@ class SessionReplay:
     not issue commands to the digitizer or claim to reproduce analog conditions.
     """
 
-    def __init__(self, directory: Path, *, verify_hashes: bool = True) -> None:
+    def __init__(
+        self, directory: Path, *, verify_hashes: bool = True, progress: ReplayProgress | None = None
+    ) -> None:
         self.directory = Path(directory)
         manifest_path = self.directory / "manifest.json"
         try:
@@ -216,7 +224,7 @@ class SessionReplay:
             if not path.is_file():
                 raise ValueError(f"session member is missing: {path.name}")
         if verify_hashes:
-            self._verify_hashes()
+            self._verify_hashes(progress)
         with h5py.File(self.streams_path, "r") as h5:
             if h5.attrs.get("format") != SESSION_FORMAT:
                 raise ValueError("streams.h5 has an incompatible format marker")
@@ -236,7 +244,7 @@ class SessionReplay:
     def integrity(self) -> str:
         return str(self.manifest.get("integrity", "unknown"))
 
-    def _verify_hashes(self) -> None:
+    def _verify_hashes(self, progress: ReplayProgress | None) -> None:
         hashes = self.manifest.get("sha256")
         if hashes is None:
             if self.capture_complete:
@@ -250,7 +258,10 @@ class SessionReplay:
             if name not in SESSION_MEMBERS.values():
                 raise ValueError("unexpected session hash member")
             path = self.directory / str(name)
-            if not path.is_file() or _sha256(path) != expected:
+            report = None
+            if progress is not None and path.is_file():
+                report = partial(_hash_progress, progress, path.name, path.stat().st_size)
+            if not path.is_file() or _sha256(path, report) != expected:
                 raise ValueError(f"session integrity check failed for {name}")
 
     def timeline(self) -> Iterator[dict[str, Any]]:
@@ -533,6 +544,8 @@ class SessionReplay:
             energy_bin_ch0=energy_bins[0],
             energy_bin_ch1=energy_bins[1],
             fine_timing=str(display.get("timing_mode", "coarse")) == "cfd",
+            filter_zero_zc_offset=bool(display.get("filter_zero_zc_offset", False)),
+            fit_y0=bool(display.get("fit_y0", True)),
             random_sidebands=bool(display.get("matrix_random_sidebands", True)),
             random_sideband_gap_q=time_q(
                 display.get("matrix_random_gap_ns", 0.0),
@@ -999,7 +1012,9 @@ class SessionReplay:
         """Return MCA polls (compatibility materialization API)."""
         return list(self.iter_mca_readbacks())
 
-    def mca_event_spectrum(self, channel: int, *, bins: int = 16384) -> np.ndarray:
+    def mca_event_spectrum(
+        self, channel: int, *, bins: int = 16384, progress: ReplayProgress | None = None
+    ) -> np.ndarray:
         """Rebuild a spectrum with the capture-derived list-mode mapping."""
         if bins <= 0:
             raise ValueError("bins must be positive")
@@ -1028,6 +1043,9 @@ class SessionReplay:
                 if len(counts) > bins:
                     raise ValueError("recorded event maps outside the requested spectrum")
                 result += np.asarray(counts[:bins], dtype=np.uint64)
+                if progress is not None:
+                    done = min(offset + chunk_size, committed)
+                    progress(f"Rebuilding MCA CH{channel}", done, committed)
         result.setflags(write=False)
         return result
 
@@ -1048,14 +1066,14 @@ class SessionReplay:
         values.setflags(write=False)
         return values
 
-    def replay_mca_spectra(self) -> list[Spectrum]:
+    def replay_mca_spectra(self, *, progress: ReplayProgress | None = None) -> list[Spectrum]:
         """Return one deterministic analysis input for every recorded MCA channel."""
         event_channels = set(self.mca_event_channels())
         readback_channels = set(self.mca_readback_channels())
         spectra: list[Spectrum] = []
         for channel in sorted(event_channels | readback_channels):
             if channel in event_channels:
-                counts = self.mca_event_spectrum(channel)
+                counts = self.mca_event_spectrum(channel, progress=progress)
                 replay_source = "list_mode_events"
                 history = ("session replay: trapezoid_energy >> 2",)
             else:

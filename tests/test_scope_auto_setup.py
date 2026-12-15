@@ -4,14 +4,16 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from pytestqt.qtbot import QtBot
 
 from nlab.controllers import scope_controller as scope_controller_module
-from nlab.controllers.scope_controller import ScopeController
+from nlab.controllers.scope_controller import DisplayMode, ScopeController
 from nlab.hardware.digitizer.scope import TriggerMode
 from nlab.workers.scope_auto_setup_worker import (
     ScopeAutoSetupProcedure,
     _estimate_signal,
 )
+from tests._controller_harness import scope_model
 
 
 class _FakePulseScope:
@@ -35,6 +37,9 @@ class _FakePulseScope:
         self.pulse_calls = pulse_calls
         self.pulse_width = pulse_width
         self.acquire_count = 0
+
+    def close(self) -> None:
+        self.stop()
 
     def get_enable(self) -> bool:
         return self.enabled
@@ -124,6 +129,33 @@ def test_auto_setup_centers_pulse_and_selects_edge(
     assert not scope.enabled
     assert scope.frame_samples == 1024
     assert scope.pretrigger_samples == 32
+
+
+def test_drag_keeps_measured_sensitivity_when_auto_setup_finds_no_pulse(
+    qtbot: QtBot, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A quiet input still provides a valid baseline response (+64 ADC/step).
+    isolated = _FakePulseScope(amplitude=0)
+    scope = scope_model()
+    scope.get_viewer_frame_samples_limit.return_value = None
+    scope.create_isolated_client.return_value = isolated
+    controller = ScopeController(scope)
+    qtbot.addWidget(controller)
+    monkeypatch.setattr(ScopeAutoSetupProcedure, "_sleep_checked", lambda self, delay: None)
+    controller._on_auto_setup()
+    qtbot.waitUntil(lambda: controller._auto_setup_thread is None)
+    assert "no clear unipolar pulse" in controller.status.text()
+    assert isolated.dac_value == 386
+
+    controller._set_display_mode(DisplayMode.RAW)
+    controller._on_frame_received([np.arange(4) * 8, np.zeros(4, dtype=np.int16)])
+    scope.set_dac_value.reset_mock()
+    curve = controller._raw_curve
+    curve.drag_started.emit()
+    curve.drag_moved.emit(0.0, 128.0)
+    assert "approximate" not in controller.status.text()
+    curve.drag_finished.emit(False)
+    scope.set_dac_value.assert_called_once_with(514)
 
 
 def test_auto_setup_restores_settings_when_no_signal_is_found() -> None:
