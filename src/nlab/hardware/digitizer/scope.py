@@ -11,6 +11,10 @@ from .backends.base import ScopeBackend
 
 SCOPE_ADC_SAMPLE_PERIOD_NS = 2
 SCOPE_DATAPATH_CLOCK_PERIOD_NS = 8
+# PetaLinux 98ced6f docs/user-api.md, "Sample scale": 12-bit samples
+# occupy the high 12 bits. These are sample rails, not trigger limits.
+SCOPE_ADC_LOW = -32_768
+SCOPE_ADC_HIGH = 32_752
 
 # ---------------------------------------------------------------------------
 # Parameter spec types — used for validation and GUI settings generation

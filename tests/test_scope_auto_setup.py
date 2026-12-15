@@ -6,14 +6,16 @@ import numpy as np
 import pytest
 from pytestqt.qtbot import QtBot
 
+from nlab.analysis.pulse_guidance import PulseProfile, mca_guidance, pulse_profile
 from nlab.controllers import scope_controller as scope_controller_module
+from nlab.controllers.mca_controller import MCAController
 from nlab.controllers.scope_controller import DisplayMode, ScopeController
 from nlab.hardware.digitizer.scope import TriggerMode
 from nlab.workers.scope_auto_setup_worker import (
     ScopeAutoSetupProcedure,
     _estimate_signal,
 )
-from tests._controller_harness import scope_model
+from tests._controller_harness import recording_digitizer, scope_model
 
 
 class _FakePulseScope:
@@ -156,6 +158,72 @@ def test_drag_keeps_measured_sensitivity_when_auto_setup_finds_no_pulse(
     assert "approximate" not in controller.status.text()
     curve.drag_finished.emit(False)
     scope.set_dac_value.assert_called_once_with(514)
+
+
+def test_auto_setup_sends_read_only_advice_to_matching_mca(qtbot, monkeypatch):
+    scope = scope_model()
+    scope.get_viewer_frame_samples_limit.return_value = None
+    scope.create_isolated_client.return_value = _FakePulseScope(amplitude=16_000)
+    view = ScopeController(scope)
+    device, backend, _ = recording_digitizer()
+    mca = MCAController(device.mca)
+    qtbot.addWidget(view)
+    qtbot.addWidget(mca)
+    view.auto_setup_profile.connect(mca.set_auto_setup_profile)
+    mca.ui.cbCfdEnable.setChecked(True)
+    backend.writes.clear()
+    monkeypatch.setattr(ScopeAutoSetupProcedure, "_sleep_checked", lambda self, delay: None)
+    view._on_auto_setup()
+    qtbot.waitUntil(lambda: view._auto_setup_thread is None)
+    assert "negative" in view.auto_setup_label.text()
+    assert "unresolved at 8 ns/point" in view.auto_setup_label.text()
+    assert "24 vs 32 ns" in mca.guidance_label.text()
+    assert mca.ui.spinCfdTwLow.value() == 24
+    assert not backend.writes
+    view.ui.spinDacValue.setValue(510)
+    assert mca.guidance_label.isHidden() and view.auto_setup_label.isHidden()
+
+
+@pytest.mark.parametrize("polarity", [-1, 1])
+def test_auto_setup_estimates_tail_and_recommends_pzc_only_for_shaped_triggers(polarity):
+    tail = 16_000 * np.exp(-np.arange(80) * 8 / 49)
+    frame = (polarity * np.r_[np.zeros(12), 8000, tail]).round().astype(np.int16)
+    profile = pulse_profile(
+        [frame] * 4, baseline=0, noise_sigma=12, polarity=polarity, verified=True,
+    )
+    assert profile.rise_ns == pytest.approx(12.8)
+    assert profile.decay_ns == pytest.approx(49, abs=0.1)
+    params = dict(
+        positive=polarity > 0, f_delay_ns=40, pzc=32761, cfd_enabled=True,
+        pretrigger_ns=64, low_ns=64, high_ns=96, frame_ns=248,
+    )
+    plain = mca_guidance(profile, trigger_source=0, **params)
+    assert "64 vs 72 ns" in plain and "PZC" not in plain
+    for source in (1, 2):
+        shaped = mca_guidance(profile, trigger_source=source, **params)
+        assert f"≈ {round(32768 * np.exp(-40 / profile.decay_ns))}" in shaped
+    params["high_ns"] = 64
+    assert "72 ns" not in mca_guidance(profile, trigger_source=0, **params)
+    params["high_ns"] = 248
+    assert "Check CFD timing" in mca_guidance(profile, trigger_source=0, **params)
+
+
+def test_auto_setup_withholds_unsafe_or_unsubstantiated_suggestions():
+    params = dict(
+        positive=False, trigger_source=2, f_delay_ns=40, pzc=32761,
+        cfd_enabled=True, pretrigger_ns=40, low_ns=40, high_ns=88, frame_ns=248,
+    )
+    assert "40 vs 48 ns" in mca_guidance(PulseProfile(-1, 18000, 24, 10), **params)
+    assert "Small pulses" in mca_guidance(PulseProfile(-1, 2000, 24, 10), **params)
+    assert "48 ns" not in mca_guidance(PulseProfile(-1, 18000, 24, 50), **params)
+    assert "polarity" in mca_guidance(PulseProfile(1, 18000, 24, 10), **params)
+    for verified, minimum in ((True, -32768), (False, -16000), (True, -80)):
+        frame = np.array([0, 0, 0, minimum, minimum, 0])
+        profile = pulse_profile(
+            [frame] * 3, baseline=0, noise_sigma=24, verified=verified, polarity=-1,
+        )
+        assert profile.caution
+        assert mca_guidance(profile, **params) == profile.caution
 
 
 def test_auto_setup_restores_settings_when_no_signal_is_found() -> None:

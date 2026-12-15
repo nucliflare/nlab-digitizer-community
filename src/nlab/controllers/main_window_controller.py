@@ -524,6 +524,9 @@ class MainWindowController:
                     measurement_configuration=self.configuration_document,
                 )
                 self._set_controller_channel_label(mca_ctrl, ch_label)
+                profile_slot = getattr(mca_ctrl, "set_auto_setup_profile", None)
+                if callable(profile_slot):
+                    self._connect_optional_signal(scope_ctrl, "auto_setup_profile", profile_slot)
                 self._mca_controllers.append(mca_ctrl)
                 self._connect_optional_signal(
                     mca_ctrl, "measurement_active_changed", self._measurement_state_changed,

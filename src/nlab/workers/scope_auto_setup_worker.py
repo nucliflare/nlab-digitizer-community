@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import numpy as np
 from PySide6.QtCore import QObject, Signal, Slot
 
+from nlab.analysis.pulse_guidance import PulseProfile, pulse_profile
 from nlab.hardware.digitizer.scope import (
     PARAMETER_SPECS,
     RangeSpec,
@@ -44,6 +45,7 @@ class ScopeAutoSetupResult:
     verified: bool
     frame: np.ndarray
     dac_slope: float | None = None  # Measured raw ADC counts per baseline DAC unit.
+    profile: PulseProfile | None = None
 
 
 @dataclass(frozen=True)
@@ -264,6 +266,16 @@ class ScopeAutoSetupProcedure:
             frame = np.asarray(frame, dtype=np.int16).copy()
             self._scope.stop()
 
+            # Advisory analysis must never undo a successful trigger setup.
+            profile = None
+            try:
+                profile = pulse_profile(
+                    [*adjusted_frames, frame[:state.frame_samples // 4]],
+                    baseline=adjusted.baseline, noise_sigma=adjusted.noise_sigma,
+                    polarity=adjusted.polarity, verified=verified,
+                )
+            except (ArithmeticError, ValueError):
+                log.warning("Auto Setup could not evaluate pulse shape", exc_info=True)
             return ScopeAutoSetupResult(
                 dac_value=dac_value,
                 dac_slope=slope,
@@ -274,6 +286,7 @@ class ScopeAutoSetupProcedure:
                 pulse_amplitude=adjusted.amplitude,
                 verified=verified,
                 frame=frame,
+                profile=profile,
             )
         except BaseException:
             self._restore_state(state)

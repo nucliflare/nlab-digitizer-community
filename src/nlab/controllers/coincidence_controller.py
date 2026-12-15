@@ -50,6 +50,7 @@ from nlab.analysis.coincidence_matrix import (
     matrix_projections,
     select_matrix,
 )
+from nlab.analysis.timing_quality import TimingReference, comparable_peak, timing_quality
 from nlab.controllers.global_controller import GlobalController
 from nlab.controllers.mca_controller import MCAController
 from nlab.hardware.digitizer.digitizer import Digitizer
@@ -145,6 +146,9 @@ class CoincidenceController(QWidget):
         self._analysis: CoincidenceAnalysisThread | None = None
         self._last_rendered_snapshot: CoincidenceSnapshot | None = None
         self._timing_fit: CoincidencePeakFit | None = None
+        self._last_peak: TimingReference | None = None
+        self._reference_peak: TimingReference | None = None
+        self._run_controls: tuple[tuple[float, ...], ...] = ()
         self._ready: set[int] = set()
         self._finished: set[int] = set()
         self._prior_ext: tuple[bool, bool] | None = None
@@ -479,7 +483,16 @@ class CoincidenceController(QWidget):
         matrix_layout.addWidget(self.matrix_status)
         self._matrix_tab_index = self.result_tabs.addTab(matrix_page, "Energy matrix")
 
-        splitter.addWidget(self.result_tabs)
+        results = QWidget()
+        results_layout = QVBoxLayout(results)
+        results_layout.setContentsMargins(0, 0, 0, 0)
+        results_layout.addWidget(self.result_tabs, 1)
+        self.quality_label = QLabel()
+        self.quality_label.setWordWrap(True)
+        self.quality_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.quality_label.hide()
+        results_layout.addWidget(self.quality_label)
+        splitter.addWidget(results)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         self._refresh_matrix_axes()
@@ -906,6 +919,7 @@ class CoincidenceController(QWidget):
             label.setText(f"CH{channel}: bins {roi[0]}–{roi[1]} ({state})")
 
     def _analysis_settings_changed(self, *_args: object) -> None:
+        self.quality_label.hide()
         self._render_roi_labels()
         try:
             settings = self._settings()
@@ -1131,6 +1145,9 @@ class CoincidenceController(QWidget):
             self._matrix_exports = []
             self._run_settings = settings
             self._run_error = None
+            self._run_controls = tuple(view.timing_signature() for view in self._mca_views)
+            self._reference_peak, self._last_peak = self._last_peak, None
+            self.quality_label.hide()
             self._finished_manifest = None
             self._timing_fit = None
             self._clear_matrix("Collecting a new coincidence energy matrix.")
@@ -1338,6 +1355,13 @@ class CoincidenceController(QWidget):
         self._timing_pending = True
         # Always hold the drained result, even if STOP happened on another tab.
         self._render()
+        if (
+            not self._run_error and self._timing_fit is not None
+            and comparable_peak(self._timing_fit)
+        ):
+            self._last_peak = TimingReference(
+                self._run_settings, self._run_controls, self._timing_fit.center_ns,
+            )
         self._buffers = None
         if self._deferred_fit_y0 is not None:
             self.set_fit_y0(self._deferred_fit_y0)
@@ -1369,6 +1393,44 @@ class CoincidenceController(QWidget):
         ch0, ch1 = snapshot.zero_offset_rejected
         return f"ZC offset 0 skipped (CH0/CH1): {ch0:,}/{ch1:,}  •  "
 
+    def _show_timing_quality(
+        self, snapshot: CoincidenceSnapshot, settings: CoincidenceSettings,
+        *, replay: bool = False,
+    ) -> None:
+        if not settings.fine_timing:
+            self.quality_label.hide()
+            return
+        previous = self._reference_peak
+        center = None
+        if (
+            not replay and not self._run_error and previous is not None
+            and previous.settings == settings and previous.controls == self._run_controls
+        ):
+            center = previous.center_ns
+        summary, warning = timing_quality(snapshot, settings, self._timing_fit, center)
+        if not replay and self._run_error:
+            warning = "Run failed. Check continuity before using these results."
+        prefix = "Replay  ·  " if replay else ""
+        message = prefix + summary + (f"  |  {warning}" if warning else "")
+        if self.quality_label.text() != message:
+            self.quality_label.setText(message)
+        style = f"color: {theme.status_color(warning=True)};" if warning else ""
+        if self.quality_label.styleSheet() != style:
+            self.quality_label.setStyleSheet(style)
+        counts = "   ".join(
+            f"CH{ch} {snapshot.cfd_usable[ch]:,} / {snapshot.cfd_candidates[ch]:,}"
+            for ch in (0, 1)
+        )
+        self.quality_label.setToolTip(
+            f"{counts}\nValid CFD marker and interpolation after ROI, before the ZC offset cut. "
+            "The denominator excludes START and zero timestamps. Paired is the fraction of "
+            "remaining events with at least one prompt partner after all cuts, per channel. "
+            "True pair efficiency requires a known pulse sequence.\n"
+            "Low coverage means fewer than half of at least 100 events have a usable time."
+        )
+        if self.quality_label.isHidden():
+            self.quality_label.show()
+
     def _render_tick(self) -> None:
         if self.isVisible() and self.result_tabs.currentIndex() != self._matrix_tab_index:
             self._render()
@@ -1389,6 +1451,7 @@ class CoincidenceController(QWidget):
             self._timing_pending = True
             self._matrix_pending = True
         if self.isVisible() and self._matrix_pending:
+            self._show_timing_quality(snapshot, self._run_settings)
             self._result_tab_changed(self.result_tabs.currentIndex())
 
     def _result_tab_changed(self, index: int) -> None:
@@ -1449,6 +1512,7 @@ class CoincidenceController(QWidget):
             else:
                 self.delay_curve.setData([], [])
         self._draw_spectra(snapshot)
+        self._show_timing_quality(snapshot, self._run_settings)
         completeness = "Live provisional" if self._is_live else "Drained"
         self.counts_label.setText(
             f"Random sideband pairs: {snapshot.random_pairs:,} | "
@@ -1506,6 +1570,7 @@ class CoincidenceController(QWidget):
             self._timing_fit,
         )
         self._draw_spectra(snapshot)
+        self._show_timing_quality(snapshot, settings, replay=True)
         self.counts_label.setText(
             f"Session replay | pairs: {snapshot.pairs:,} | "
             f"{self._zc_filter_counts(snapshot, settings)}"

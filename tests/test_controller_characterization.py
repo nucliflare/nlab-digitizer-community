@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 
+import numpy as np
 import pytest
 from PySide6.QtWidgets import QWidget
 from pytestqt.qtbot import QtBot
@@ -20,6 +21,7 @@ from nlab.controllers.scope_controller import DisplayMode, ScopeController
 from nlab.hardware.digitizer.scope import TriggerMode
 from nlab.ui.ui_scope_view import Ui_ScopeView
 from nlab.views.general_settings_dialog import GeneralSettingsDialog
+from nlab.workers.mca_worker import MCAReadback
 from tests._controller_harness import recording_digitizer, signal_log
 
 pytestmark = pytest.mark.usefixtures("isolated_qsettings")
@@ -218,6 +220,23 @@ def test_psu_monitor_reads_back_until_stopped(qtbot: QtBot) -> None:
         assert controller.ui.btnStartMonitor.isEnabled()
     finally:
         controller.stop_monitor_sync()
+
+
+def test_mca_quality_tracks_readbacks_without_writing_or_leaking_between_runs(qtbot):
+    view, backend = _mca(qtbot)
+    blank = np.zeros(16, dtype=np.int16)
+    rb = MCAReadback(blank, blank, blank, pulse_overrange=1, throughput_error=1)
+    view._update_statistics(rb)
+    assert "overrange" in view.quality_label.text() and "continuity" in view.quality_label.text()
+    view.measurement_active_changed.emit(True)
+    assert view.quality_label.isHidden()
+    view.begin_session_replay()
+    view._update_statistics(rb)
+    assert view.quality_label.text().startswith("Replay")
+    view._update_statistics(MCAReadback(blank, blank, blank))
+    assert view.quality_label.isHidden()
+    view.end_session_replay()
+    assert not backend.writes
 
 
 def test_mca_defaults_start_the_cfd_window_at_the_trigger(qtbot: QtBot) -> None:

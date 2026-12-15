@@ -14,7 +14,15 @@ from typing import Protocol
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QSettings, QSignalBlocker, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtWidgets import QDoubleSpinBox, QFileDialog, QSlider, QSpinBox, QWidget
+from PySide6.QtWidgets import (
+    QDoubleSpinBox,
+    QFileDialog,
+    QLabel,
+    QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QWidget,
+)
 
 from nlab import settings_keys
 from nlab.acquisition_policy import MCA_FIXED_LOW_PASS_PRESET
@@ -24,6 +32,7 @@ from nlab.analysis.energy_calibration import (
     FingerprintValue,
     SpectrumSnapshot,
 )
+from nlab.analysis.pulse_guidance import PulseProfile, mca_guidance
 from nlab.controllers.measurement_series import (
     MeasurementSeries,
     owner_series,
@@ -233,6 +242,22 @@ class MCAController(QWidget):
         self.status = PanelStatus(self)
         self._responsive_layout = configure_mca_layout(self, self.ui)
         self._apply_control_tooltips()
+        self._pulse_profile: PulseProfile | None = None
+        self.quality_label = QLabel()
+        self.guidance_label = QLabel()
+        for label in (self.quality_label, self.guidance_label):
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+            label.hide()
+            self.ui.plotColumn.addWidget(label)
+        self.quality_label.setStyleSheet(f"color: {theme.status_color(warning=True)};")
+        self.measurement_active_changed.connect(self._reset_quality_on_start)
+        for label in (self.ui.lblDeadTime, self.ui.lblDeadTimePercent):
+            label.setToolTip(
+                "A zero pulse dead-time counter does not establish lossless acquisition. "
+                "Check run continuity and compare counts against a known source."
+            )
 
         self._worker: MCAWorker | None = None
         self._worker_thread: QThread | None = None
@@ -325,6 +350,8 @@ class MCAController(QWidget):
         if enabled == self._replay_hardware_interlocked:
             return
         self._replay_hardware_interlocked = enabled
+        if enabled:
+            self.set_auto_setup_profile(None)
         if enabled and (series := owner_series(self)) is not None:
             series.cancel()
         if enabled and (
@@ -689,6 +716,7 @@ class MCAController(QWidget):
         )
         self.ui.spinPsdZcLow.setValue(self._mca.filters.psd_zc.get_time_window_low() * 2)
         self.ui.spinPsdZcHigh.setValue(self._mca.filters.psd_zc.get_time_window_high() * 2)
+        self._refresh_guidance()
 
         log.info("MCA ch%d: hardware state loaded into UI", self._channel)
 
@@ -1200,6 +1228,18 @@ class MCAController(QWidget):
         dialog = getattr(self, "_roi_history_dialog", None)
         if dialog is not None:
             dialog.clear_history()
+
+    def timing_signature(self) -> tuple[float, ...]:
+        """GUI settings for comparing two STARTs. No hardware reads during capture."""
+        ui = self.ui
+        return (
+            ui.comboPulsePolarity.currentIndex(), ui.comboBaseline.currentIndex(),
+            ui.comboTriggerSource.currentIndex(), ui.spinTriggerLevel.value(),
+            ui.spinFrameSamples.value(), ui.spinPretrigger.value(), ui.spinPileupWindow.value(),
+            ui.spinCrrc2Cdelay.value(), ui.spinCrrc2Fdelay.value(), ui.spinCrrc2Pzc.value(),
+            ui.cbCfdEnable.isChecked(), ui.spinCfdFactor.value(), ui.spinCfdDelay.value(),
+            ui.spinCfdTwLow.value(), ui.spinCfdTwHigh.value(), ui.cbPsdZcEnable.isChecked(),
+        )
 
     def coincidence_roi(self) -> tuple[int, int] | None:
         """Return MCA histogram bins selected by the visible ROI, inclusive."""
@@ -1761,6 +1801,36 @@ class MCAController(QWidget):
             self._last_elapsed_s = 0.0
             self._hist_curve.setData([], [])
 
+    @Slot(object)
+    def set_auto_setup_profile(self, profile: PulseProfile | None) -> None:
+        """Receive a survey from the matching Scope without changing any controls."""
+        self._pulse_profile = (
+            None if self._session_replay_active or self._replay_hardware_interlocked else profile
+        )
+        self._refresh_guidance()
+
+    def _refresh_guidance(self) -> None:
+        profile = self._pulse_profile
+        if profile is None:
+            self.guidance_label.clear()
+            self.guidance_label.hide()
+            return
+        ui = self.ui
+        advice = mca_guidance(
+            profile, positive=ui.comboPulsePolarity.currentIndex() == 1,
+            trigger_source=ui.comboTriggerSource.currentIndex(),
+            f_delay_ns=ui.spinCrrc2Fdelay.value(), pzc=ui.spinCrrc2Pzc.value(),
+            cfd_enabled=ui.cbCfdEnable.isChecked(), pretrigger_ns=ui.spinPretrigger.value(),
+            low_ns=ui.spinCfdTwLow.value(), high_ns=ui.spinCfdTwHigh.value(),
+            frame_ns=ui.spinFrameSamples.value(),
+        )
+        self.guidance_label.setText(f"Last Scope Auto Setup  ·  {advice}")
+        self.guidance_label.setToolTip(
+            f"{profile.summary()}\nSuggestions only. Stop acquisition before testing one change "
+            "at a time. Repeat Auto Setup if the input changes."
+        )
+        self.guidance_label.show()
+
     def _update_cfd_window_warning(self) -> None:
         """Flag a CFD window that starts inside the pretrigger history.
 
@@ -1783,6 +1853,11 @@ class MCAController(QWidget):
                 "\n\nStarts before the trigger: set it to at least the pretrigger "
                 f"({self.ui.spinPretrigger.value()} ns), or crossings in the "
                 "pretrigger history are reported as offset 0."
+            )
+        elif self.ui.cbCfdEnable.isChecked() and spin.value() == self.ui.spinPretrigger.value():
+            tooltip += (
+                "\n\nFast pulses can lose CFD timing here. Check coverage in Coincidence "
+                "and run Scope Auto Setup for guidance. Small pulses can benefit from this setting."
             )
         spin.setToolTip(tooltip)
 
@@ -1894,6 +1969,18 @@ class MCAController(QWidget):
             self.ui.spinPretrigger.valueChanged,
         ):
             signal.connect(lambda *_: self._update_cfd_window_warning())
+        for signal in (
+            self.ui.comboPulsePolarity.currentIndexChanged,
+            self.ui.comboTriggerSource.currentIndexChanged,
+            self.ui.spinCrrc2Fdelay.valueChanged,
+            self.ui.spinCrrc2Pzc.valueChanged,
+            self.ui.cbCfdEnable.toggled,
+            self.ui.spinPretrigger.valueChanged,
+            self.ui.spinFrameSamples.valueChanged,
+            self.ui.spinCfdTwLow.valueChanged,
+            self.ui.spinCfdTwHigh.valueChanged,
+        ):
+            signal.connect(self._refresh_guidance)
         self.ui.spinCfdFactor.editingFinished.connect(
             lambda: self._commit_hardware_setting(
                 lambda: self._mca.filters.cfd.set_factor(self.ui.spinCfdFactor.value())
@@ -3004,6 +3091,9 @@ class MCAController(QWidget):
     def begin_session_replay(self) -> None:
         """Prepare the normal MCA plots for progressive recorded readbacks."""
         self._session_replay_active = True
+        self.set_auto_setup_profile(None)
+        self.quality_label.clear()
+        self.quality_label.hide()
         self._render_timer.stop()
         self._pending_readback = None
         self._latest_readback = None
@@ -3151,6 +3241,29 @@ class MCAController(QWidget):
         if mode_changed:
             MCAController._restart_roi_history_trace(self)
 
+    def _reset_quality_on_start(self, active: bool) -> None:
+        if active:
+            self.quality_label.clear()
+            self.quality_label.hide()
+
+    def _update_quality(self, rb: MCAReadback) -> None:
+        # Flags from existing polls only. A nonzero counter cannot by itself
+        # diagnose the cause (see QA c764901 findings D1, D4, D8, D15–17).
+        issues: list[str] = []
+        if rb.throughput_error or rb.events_lost:
+            issues.append("Throughput error or event loss. Check stream continuity and rate")
+        if rb.pulse_overrange or rb.energy_overrange:
+            issues.append("Pulse or energy overrange. Check gain, baseline and energy scale")
+        if rb.energy_estimation_error:
+            issues.append("Energy errors. Check pulse spacing and frame length")
+        if rb.pulse_pileup:
+            issues.append("Pile-up recorded. Check pulse overlap and trigger shaping")
+        prefix = "Replay" if self._session_replay_active else "MCA"
+        message = f"{prefix}  ·  " + "  ·  ".join(issues) if issues else ""
+        if message != self.quality_label.text():
+            self.quality_label.setText(message)
+            self.quality_label.setVisible(bool(message))
+
     def _update_statistics(self, rb: MCAReadback) -> None:
         self._last_elapsed_s = rb.elapsed_time / 10.0
         self.ui.lblCountRate.setText(str(rb.count_rate))
@@ -3170,3 +3283,4 @@ class MCAController(QWidget):
         self.ui.lblEnergyOverrange.setText(str(rb.energy_overrange))
         self.ui.lblEnergyEstErr.setText(str(rb.energy_estimation_error))
         self.ui.lblThroughputErr.setText(str(rb.throughput_error))
+        self._update_quality(rb)

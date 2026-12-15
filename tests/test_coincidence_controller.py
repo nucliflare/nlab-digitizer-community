@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -117,6 +118,9 @@ class _McaView(QObject):
             cbCfdEnable=QCheckBox(),
             spinTimeLimit=QSpinBox(),
         )
+
+    def timing_signature(self) -> tuple[float, ...]:
+        return (self.ui.cbCfdEnable.isChecked(),)
 
     def coincidence_roi(self) -> tuple[int, int] | None:
         return self.roi_bounds
@@ -316,9 +320,67 @@ def test_replay_uses_recorded_zc_filter_and_shows_per_channel_counts(qtbot, monk
         controller.finish_session_replay()
         assert controller._last_rendered_snapshot.pairs == 1
         assert "ZC offset 0 skipped (CH0/CH1): 1/0" in controller.counts_label.text()
+        assert "CH0 100.0%  /  CH1 100.0%" in controller.quality_label.text()
+        assert "Paired after cuts (CH0/CH1)  100.0% / 100.0%" in controller.quality_label.text()
     finally:
         controller.end_session_replay()
     assert not controller._filter_zero_zc_offset
+
+
+def test_low_cfd_coverage_and_unique_participants_in_replay(qtbot, monkeypatch):
+    controller, _, _ = _make_controller(monkeypatch)
+    qtbot.addWidget(controller)
+    events = np.zeros(100, dtype=IIO_LM_EVENT_DTYPE)
+    events["timestamp"] = np.arange(100, 200)
+    events["marker"][:2] = 2
+    controller.begin_session_replay(CoincidenceSettings(fine_timing=True))
+    try:
+        controller.display_session_replay_events(0, events[:99])
+        assert "low CFD" not in controller.quality_label.text()
+        controller.display_session_replay_events(0, events[99:])
+        controller.display_session_replay_events(1, events[:1])
+        controller.finish_session_replay()
+        assert controller._last_rendered_snapshot.pairs == 2
+        text = controller.quality_label.text()
+        assert "CH0 2.0%  /  CH1 100.0%" in text
+        assert "CH0 low CFD" in text and "CH1 low CFD" not in text
+        assert "100.0% / 100.0%" in text  # CH1 participates once in two pairs.
+    finally:
+        controller.end_session_replay()
+    controller.begin_session_replay(CoincidenceSettings())
+    assert controller.quality_label.isHidden()
+    controller.end_session_replay()
+
+
+def test_tick_warning_compares_only_matching_drained_live_runs(qtbot, monkeypatch):
+    controller, _, views = _make_controller(monkeypatch)
+    qtbot.addWidget(controller)
+    for view in views:
+        view._mca.cfd_enabled = True
+        view.ui.cbCfdEnable.setChecked(True)
+    controller.timing_mode.setCurrentIndex(controller.timing_mode.findData("cfd"))
+    fit = CoincidencePeakFit(
+        center_ns=0.1, sigma_ns=0.2, fwhm_ns=0.471, fwhm_uncertainty_ns=0.01,
+        amplitude_per_bin=50.0, background_per_bin=1.0, signal_counts=500.0,
+        reduced_chi_square=0.9, fit_low_ns=-4.0, fit_high_ns=4.0,
+    )
+    monkeypatch.setattr("nlab.workers.coincidence_worker.fit_coincidence_peak", lambda *_: fit)
+
+    def run(center, *, fail=False):
+        nonlocal fit
+        fit = replace(fit, center_ns=center)
+        controller.start()
+        controller._begin_stop("test failure" if fail else None)
+        controller.finish_shutdown_sync()
+        return controller.quality_label.text()
+
+    assert "Check sync" not in run(-20)
+    assert "Check sync" not in run(-18)
+    assert "moved +8.00 ns" in run(-10)
+    controller.offset.setValue(8.0)
+    assert "Check sync" not in run(-18)  # calibration changed
+    assert "Run failed" in run(-10, fail=True)
+    assert "Check sync" not in run(-18)
 
 
 def test_fine_precision_requires_explicit_mode_and_both_mca_cfd_controls(

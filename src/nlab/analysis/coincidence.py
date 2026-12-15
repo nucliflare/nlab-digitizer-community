@@ -178,6 +178,9 @@ class CoincidenceSnapshot:
     outside_roi: int
     energy_overflow: int
     zero_offset_rejected: tuple[int, int] = (0, 0)
+    # Fine mode only, after ROI and before the optional zero-offset cut.
+    cfd_candidates: tuple[int, int] = (0, 0)
+    cfd_usable: tuple[int, int] = (0, 0)
 
 
 @dataclass(frozen=True)
@@ -485,6 +488,8 @@ class CoincidenceAnalyzer:
         self.psd_zc_valid = 0
         self.cfd_skipped = 0
         self.zero_offset_rejected = [0, 0]
+        self.cfd_candidates = [0, 0]
+        self.cfd_usable = [0, 0]
         self.fine_out_of_range = 0
         self.offset_boundary_pairs = 0
         self.outside_roi = 0
@@ -548,20 +553,23 @@ class CoincidenceAnalyzer:
             selected &= inside
 
         if self.settings.fine_timing:
+            candidates = int(np.count_nonzero(selected))
+            self.cfd_candidates[channel] += candidates
             estimates = events["zc_estimation"]
             fine_in_range = (estimates >= FINE_RAW_MIN) & (estimates <= FINE_RAW_MAX)
             self.fine_out_of_range += int(np.count_nonzero(selected & cfd_valid & ~fine_in_range))
-            eligible = cfd_valid & fine_in_range
+            selected &= cfd_valid & fine_in_range
+            usable = int(np.count_nonzero(selected))
+            self.cfd_usable[channel] += usable
+            self.cfd_skipped += candidates - usable
             if self.settings.filter_zero_zc_offset:
                 # The optional cut tests the whole-sample offset. A zero
                 # interpolation fraction alone is a valid sample crossing.
                 zero_offset = events["zc_offset"] == 0
-                self.zero_offset_rejected[channel] += int(
-                    np.count_nonzero(selected & eligible & zero_offset)
-                )
-                eligible &= ~zero_offset
-            self.cfd_skipped += int(np.count_nonzero(selected & ~eligible))
-            selected &= eligible
+                rejected = int(np.count_nonzero(selected & zero_offset))
+                self.zero_offset_rejected[channel] += rejected
+                self.cfd_skipped += rejected
+                selected &= ~zero_offset
 
         if self._lanes is not None:
             # Reserve signed headroom for fixed-point conversion, calibration,
@@ -665,6 +673,8 @@ class CoincidenceAnalyzer:
             self.outside_roi,
             self.energy_overflow,
             (self.zero_offset_rejected[0], self.zero_offset_rejected[1]),
+            (self.cfd_candidates[0], self.cfd_candidates[1]),
+            (self.cfd_usable[0], self.cfd_usable[1]),
         )
 
     def _use_scalar_events(self) -> None:

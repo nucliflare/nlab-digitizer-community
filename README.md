@@ -99,6 +99,14 @@ If a device fails during a write, check the earlier channels before retrying.
    **Auto Setup**. Check its result, the signal polarity, and trigger settings.
 3. Click **Start** to view waveforms and **Stop** to finish.
 
+After **Auto Setup**, look below the Scope plot for the last survey and below
+the same channel's **MCA** plots for suggestions. The survey reuses 8 ns
+viewer points. It estimates the leading edge and, when repeatable, a single
+exponential decay. For large, fast pulses it can suggest comparing two
+**CFD → TW low** values. For shaped triggers it can estimate a **PZC coeff**
+for the current F delay. Auto Setup still adjusts Scope only. Stop acquisition
+before trying one MCA change at a time. Repeat the survey if the input changes.
+
 **View → Scope Signal Bounds** toggles the dashed outline on all Scope channels.
 It is on by default. Raw and Persistence show the ADC limits (−32,768 to
 +32,752 raw) and the interval from zero to the end of the configured frame.
@@ -169,6 +177,11 @@ while counters and completion checks keep their normal cadence. Showing the
 histogram or recording a session restores the full polling rate. The hidden
 histogram gets a final readout when the measurement stops.
 
+The **MCA** footer highlights overrange, pile-up, energy estimation errors,
+throughput errors and reported event losses from the existing counter polls.
+Use the counters and the final recording continuity result together. A zero
+dead-time readout alone cannot establish that every pulse was recorded.
+
 Live coincidence analysis processes queued events independently of the 10 Hz
 display updates. Open **Energy matrix** to draw the latest full matrix.
 Live count axes leave headroom so small increases keep the scale steady.
@@ -189,6 +202,18 @@ On the same page, **Fit Gaussian Y0 offset** estimates a constant background
 in counts per bin by default. Clear it to fix the background at zero.
 Changing Y0 refits the existing CFD timing histogram without clearing counts.
 The footer shows the background and the reduced chi-square.
+
+In **CFD fine** mode, **CFD after ROI** shows each channel's fraction of
+events with a usable fine time before the optional zero-offset cut. Hover
+for the counts. A warning appears below 50% after at least 100 candidates.
+For ordinary **AND**, **Paired after cuts** counts each surviving event
+with at least one prompt partner once. Both percentages describe recorded
+events. Measuring true pair efficiency requires a known input sequence.
+
+The timing footer flags a narrow peak near the gate edge or a shift of about
+one 8 ns tick between comparable live runs. Check common START, the source
+and the input paths before changing calibration. Replay uses recorded events
+and stays separate from the live reference.
 
 **Coincidence** excludes the initial list-mode START record from event
 selection on each channel, including during replay. The recorded data retain

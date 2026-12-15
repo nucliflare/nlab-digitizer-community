@@ -191,6 +191,26 @@ the worker to finish. Inspect its verification result and the next real pulse.
 Noise-only data or an unsuitable signal can prevent a verified result; do not
 treat the proposed settings as universal detector calibration.
 
+**Last Auto Setup** uses the existing post-adjustment viewer frames. The
+10–90% rise and decay estimates need at least three usable pulses. The viewer
+averages over 8 ns, so check very fast edges with raw waveforms. An unverified
+trigger, clipping or too few clean pulses withholds numerical suggestions.
+Changing the baseline DAC, starting another survey or entering replay clears
+the previous advice.
+
+Look below the **MCA** plots on the same channel for manual checks. Verify
+polarity first. For a rise of at most 16 ns and a peak of at least 20% of
+the ADC span, compare **TW low** at the pretrigger with one 8 ns step later
+if it fits the window. Below 10% of the span, check the earlier setting for
+small pulses. These thresholds guide a trial. Check coverage, the timing
+peak width and the response to small pulses on the actual source.
+
+With trigger source 1 or 2 and a consistent exponential tail, the suggested
+raw **PZC coeff** is rounded from `32768 × exp(−F delay / τ)`. The fit uses
+the 80–20% part of the tail. Inspect the trigger trace for repeated crossings
+and check close pulses. Multiple decay components can invalidate the estimate.
+Only the operator can apply these changes in MCA. Stop acquisition first.
+
 ## Scope — DMA waveform recording {#scope-dma}
 
 **Record DMA frames** selects full-frame waveform capture. Choose a new destination
@@ -1231,6 +1251,22 @@ Coarse timing and CFD fine timing use different qualifications. Fine display
 bins do not prove that the detector, interpolation, or calibration achieves that
 resolution. Use the record schema matched to the firmware and inspect valid
 timing counts and fit diagnostics. Keep the lower boundary below the upper one.
+
+**CFD after ROI** counts usable CFD markers with signed interpolation in
+range, excluding PSD zero crossings. Each channel's denominator contains
+nonzero timestamps in its active energy region, excluding START. The warning
+threshold is fewer than half usable among at least 100 candidates.
+**Paired after cuts** uses the events remaining after CFD and the optional
+offset cut. A participant in several prompt pairs counts once. This measure
+applies to ordinary AND only. A dash means the denominator is zero. Wait
+for both streams to drain before comparing runs.
+
+With at least 100 fitted signal counts and FWHM below 4 ns the display flags
+a peak within one FWHM or one bin of the gate edge. A centre shift of
+8 ± 0.5 ns in either direction from the previous successful live START with
+matching timing controls and analysis settings suggests a synchronization
+check. Verify the input delay and peak identity too. The warning leaves the
+calibration and recorded times unchanged.
 
 **Settings → General Settings → Coincidence → Filter out events without ZC correction**
 skips CFD events with `zc_offset = 0` before pairing on either channel. A zero

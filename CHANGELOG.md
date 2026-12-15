@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Coincidence shows per-channel CFD coverage and the share of selected
+  events with prompt partners. It flags low coverage, out-of-range estimates,
+  peaks near timing boundaries and possible one-tick shifts between live runs.
+- MCA highlights acquisition counter warnings. Scope Auto Setup reports
+  measured pulse characteristics and suggests channel-specific CFD window
+  and pole-zero checks without changing MCA settings.
+
 ## [0.10.0] — 2026-12-15
 
 ### Added

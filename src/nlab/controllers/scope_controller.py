@@ -74,6 +74,8 @@ from nlab.hardware.digitizer.dma import (
     ScopeFrameBuffer,
 )
 from nlab.hardware.digitizer.scope import (
+    SCOPE_ADC_HIGH,
+    SCOPE_ADC_LOW,
     SCOPE_ADC_SAMPLE_PERIOD_NS,
     SCOPE_DATAPATH_CLOCK_PERIOD_NS,
     ListSpec,
@@ -151,11 +153,6 @@ _SCOPE_CONTROL_TOOLTIPS = {
 # (PetaLinux 98ced6f, vdpp-afe-dac/README), so prefer a channel measurement.
 _APPROX_ADC_PER_DAC = -126.6
 
-# PetaLinux 98ced6f docs/user-api.md, "Sample scale": current signed
-# 12-bit samples occupy the high 12 bits. Use these rails for display only.
-_ADC_LOW = -32_768
-_ADC_HIGH = 32_752
-
 _SPECTRUM_COUNTS = (10, 30, 100, 300, 1000, 0)
 _SPECTRUM_SETTINGS = (
     "window", "averaging", "average_count", "unit", "log_frequency", "mean4_compensation",
@@ -218,6 +215,7 @@ class ScopeController(QWidget):
     _THRESHOLD_MARKER_COLOR = "#a66f6f"
     _PRETRIGGER_MARKER_COLOR = "#648b71"
     current_dma_state_changed = Signal(bool, str)
+    auto_setup_profile = Signal(object)
     session_viewer_frame = Signal(int, object, int)
     measurement_active_changed = Signal(bool)
     connection_lost = Signal(str)
@@ -248,6 +246,14 @@ class ScopeController(QWidget):
         self.status = PanelStatus(self)
         configure_scope_layout(self, self.ui)
         self._apply_control_tooltips()
+        self.auto_setup_label = QLabel()
+        self.auto_setup_label.setWordWrap(True)
+        self.auto_setup_label.setToolTip(
+            "Last Auto Setup survey using 8 ns viewer points. MCA suggestions are "
+            "shown on the same channel when available. No MCA settings are written."
+        )
+        self.auto_setup_label.hide()
+        self.ui.waveformLayout.addWidget(self.auto_setup_label)
 
         self._acquiring = False
         # _acquiring describes one in-flight viewer request, not the run.
@@ -574,6 +580,7 @@ class ScopeController(QWidget):
 
     def begin_session_replay(self, *, frame_count: int, duration_ns: int) -> None:
         """Stop live acquisition and isolate this view for recorded playback."""
+        self._clear_auto_setup_profile()
         if getattr(self, "_session_replay_active", False):
             self.end_session_replay()
         self.clear_scope_distribution()
@@ -863,6 +870,7 @@ class ScopeController(QWidget):
             self.ui.spinDacValue,
             lambda v: self._scope.set_dac_value(v),
         )
+        self.ui.spinDacValue.valueChanged.connect(self._clear_auto_setup_profile)
         self.ui.cbMoveThreshold.toggled.connect(self._update_waveform_drag_enabled)
         self._raw_curve.drag_started.connect(self._on_waveform_drag_started)
         self._raw_curve.drag_moved.connect(self._on_waveform_drag_moved)
@@ -1103,7 +1111,7 @@ class ScopeController(QWidget):
         preview = state.y + y_shift
         if y_shift:
             # Limit only this temporary drawing, never the acquired samples.
-            np.clip(preview, _ADC_LOW, _ADC_HIGH, out=preview)
+            np.clip(preview, SCOPE_ADC_LOW, SCOPE_ADC_HIGH, out=preview)
         self._raw_curve.setData(state.x + x_shift, preview)
         self._update_adc_warning(preview, preview=bool(y_shift))
         calibration = "" if self._dac_adc_slope is not None else " (DAC preview approximate)"
@@ -1840,6 +1848,12 @@ class ScopeController(QWidget):
     # Auto Setup
     # ------------------------------------------------------------------
 
+    def _clear_auto_setup_profile(self) -> None:
+        if self.auto_setup_label.text():
+            self.auto_setup_label.clear()
+            self.auto_setup_label.hide()
+            self.auto_setup_profile.emit(None)
+
     def _on_auto_setup(self) -> None:
         if not self._scope.dac_available():
             self.status.setText("Auto Setup requires an available AFE DAC output")
@@ -1867,6 +1881,7 @@ class ScopeController(QWidget):
             self.status.setText("Disable Record DMA frames before Auto Setup")
             return
 
+        self._clear_auto_setup_profile()
         self._auto_setup_result = None
         self._auto_setup_error = None
         worker = ScopeAutoSetupWorker(self._scope.create_isolated_client)
@@ -1952,6 +1967,10 @@ class ScopeController(QWidget):
                 frame = result.frame[: self._frame_samples_from_ui() // 4]
                 raw_time = np.arange(len(frame)) * self._VIEWER_POINT_PERIOD_NS
                 self._on_frame_received([raw_time, frame])
+                if result.profile is not None:
+                    self.auto_setup_label.setText(f"Last Auto Setup  ·  {result.profile.summary()}")
+                    self.auto_setup_label.show()
+                    self.auto_setup_profile.emit(result.profile)
                 verification = "verified" if result.verified else "set; pulse not re-observed"
                 self.status.setText(
                     f"Auto Setup {verification}: DAC {result.dac_value}, "
@@ -2317,8 +2336,8 @@ class ScopeController(QWidget):
     def _update_adc_warning(self, samples: np.ndarray | None, *, preview: bool = False) -> None:
         text = ""
         if samples is not None and samples.size:
-            low = samples.min() <= _ADC_LOW
-            high = samples.max() >= _ADC_HIGH
+            low = samples.min() <= SCOPE_ADC_LOW
+            high = samples.max() >= SCOPE_ADC_HIGH
             if low or high:
                 side = "both limits" if low and high else "lower limit" if low else "upper limit"
                 label = "Preview · ADC clipping risk" if preview else "ADC saturation"
@@ -3173,7 +3192,7 @@ class ScopeController(QWidget):
     def _set_waveform_extent(self, duration_ns: int) -> float:
         self._time_scale = time_axis_scale(duration_ns)
         duration = self._time_scale.from_nanoseconds(duration_ns)
-        self._signal_bounds.setRect(0, _ADC_LOW, duration, _ADC_HIGH - _ADC_LOW)
+        self._signal_bounds.setRect(0, SCOPE_ADC_LOW, duration, SCOPE_ADC_HIGH - SCOPE_ADC_LOW)
         self._signal_bounds.setVisible(self._signal_bounds_enabled)
         self._fit_waveform_view()
         return duration

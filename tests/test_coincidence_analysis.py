@@ -49,6 +49,26 @@ def _analyze(
     return analyzer
 
 
+def test_fine_coverage_uses_roi_events_before_optional_offset_filter() -> None:
+    ch0 = _events(
+        (1, 0, 0xC0), (10, 4, 2), (20, 4, 2), (30, 4, 10), (40, 4, 2),
+        (50, 4, 0), (60, 16, 2), (0, 0, 0),
+    )
+    ch0["zc_offset"][2] = 4
+    ch0["zc_estimation"][4] = 1  # CFD flag, but invalid interpolation.
+    ch1 = ch0[2:3]
+    cfg = CoincidenceSettings(fine_timing=True, roi_ch0=(0, 1))
+    for enabled in (False, True):
+        run = _analyze(replace(cfg, filter_zero_zc_offset=enabled), ch0, ch1)
+        snap = run.snapshot()
+        assert snap.cfd_candidates == (5, 1)
+        assert snap.cfd_usable == (2, 1)
+        assert snap.zero_offset_rejected == (int(enabled), 0)
+        assert snap.cfd_skipped == 3 + int(enabled)
+        assert snap.fine_out_of_range == 1
+        assert snap.pairs == 1
+
+
 @pytest.mark.parametrize("fine, sidebands", [(False, False), (False, True), (True, True)])
 def test_batched_and_matches_scalar_at_each_watermark(fine: bool, sidebands: bool) -> None:
     settings = CoincidenceSettings(
