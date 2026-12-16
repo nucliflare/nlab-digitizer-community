@@ -1,10 +1,10 @@
-"""Editable PSD regions and navigation through their original waveform frames."""
+"""Editable regions on waveform maps and navigation through their original frames."""
 
 from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, Signal
+from PySide6.QtCore import QPointF, QSignalBlocker, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget
 
 from nlab.analysis.psd_selection import points_in_polygon
@@ -16,9 +16,12 @@ class WaveformClusterSelection(QWidget):
     selection_changed = Signal(object)  # None = unfiltered; empty array = no matches.
     frame_requested = Signal(int)
 
-    def __init__(self, plot: pg.PlotItem, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, plot: pg.PlotItem, parent: QWidget | None = None, *, pileup: bool = False,
+    ) -> None:
         super().__init__(parent)
-        self.setProperty("nlabHelpTopic", "waveform-clusters")
+        self._pileup = pileup
+        self.setProperty("nlabHelpTopic", "waveform-pileup" if pileup else "waveform-clusters")
         self._plot = plot
         self._frames = np.empty(0, dtype=np.int64)
         self._energy = np.empty(0)
@@ -36,13 +39,18 @@ class WaveformClusterSelection(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
-        row.addWidget(QLabel("Waveform cluster:", self))
+        row.addWidget(QLabel("Pairs" if pileup else "Waveform cluster:", self))
+        self.all_button = QPushButton("All pairs", self)
+        self.all_button.setVisible(pileup)
+        self.all_button.clicked.connect(self._select_all)
+        row.addWidget(self.all_button)
         self.rectangle_button = QPushButton("Rectangle", self)
         self.polygon_button = QPushButton("Polygon", self)
         self.apply_button = QPushButton("Apply selection", self)
         self.clear_button = QPushButton("Clear selection", self)
         self.average_button = QPushButton("Show average waveform", self)
         self.average_button.setCheckable(True)
+        self.average_button.setVisible(not pileup)
         self.average_button.setToolTip(
             "Overlay the mean of all selected waveforms, with each event's baseline "
             "removed and reconstruction polarity applied. No peak alignment or amplitude "
@@ -72,6 +80,12 @@ class WaveformClusterSelection(QWidget):
             "Only events included by the reconstruction's stride, limit, and display ranges "
             "can be selected. Changing analysis settings invalidates the selection."
         )
+        if pileup:
+            self.setToolTip(
+                "Browse all detected pairs or draw a region and apply it. Boundaries are "
+                "included. The upper views use the matching original frames while this "
+                "tab is active. The PSD selection is preserved."
+            )
         self.rectangle_button.clicked.connect(lambda: self.add_region("rectangle"))
         self.polygon_button.clicked.connect(lambda: self.add_region("polygon"))
         self.apply_button.clicked.connect(self.apply_selection)
@@ -99,7 +113,8 @@ class WaveformClusterSelection(QWidget):
         self._frames = np.empty(0, dtype=np.int64)
         self._energy, self._ratio = np.empty(0), np.empty(0)
         self._point.clear()
-        self.status.setText("Reconstruct PSD to select waveforms.")
+        self.status.setText("Run detection to browse pairs." if self._pileup else
+                            "Reconstruct PSD to select waveforms.")
         self._update_buttons()
 
     def set_busy(self, busy: bool) -> None:
@@ -171,8 +186,15 @@ class WaveformClusterSelection(QWidget):
         except ValueError as exc:
             self.status.setText(str(exc))
             return
+        self._select(self._frames[mask])
+
+    def _select_all(self) -> None:
+        self.clear_selection()
+        self._select(self._frames)
+
+    def _select(self, frames: np.ndarray) -> None:
         self.average_button.setChecked(False)
-        self._selected = self._frames[mask].copy()
+        self._selected = frames.view()
         self._selected.setflags(write=False)
         count = len(self._selected)
         self.match_spin.blockSignals(True)
@@ -204,10 +226,19 @@ class WaveformClusterSelection(QWidget):
             self._plot.removeItem(self._roi)
             self._roi = None
         self._clear_matches()
-        self.status.setText("All frames available; add a region to filter waveforms.")
+        if self._pileup:
+            self.status.setText("Pair filter cleared. Browse all pairs or add a region.")
+        else:
+            self.status.setText("All frames available; add a region to filter waveforms.")
         self._update_buttons()
 
     def set_current_frame(self, frame: int) -> None:
+        if self._selected is not None:
+            match = int(np.searchsorted(self._selected, frame))
+            if match < len(self._selected) and self._selected[match] == frame:
+                with QSignalBlocker(self.match_spin):
+                    self.match_spin.setValue(match + 1)
+                self._update_buttons()
         position = int(np.searchsorted(self._frames, frame))
         if position < len(self._frames) and self._frames[position] == frame:
             self._point.setData([self._energy[position]], [self._ratio[position]])
@@ -216,6 +247,7 @@ class WaveformClusterSelection(QWidget):
 
     def _update_buttons(self) -> None:
         available = bool(len(self._frames)) and not self._busy
+        self.all_button.setEnabled(available)
         self.rectangle_button.setEnabled(available)
         self.polygon_button.setEnabled(available)
         self.apply_button.setEnabled(available and self._roi is not None)

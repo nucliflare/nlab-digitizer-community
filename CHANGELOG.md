@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Waveform Analysis has a **Pile-up** tab for detecting resolved secondary
+  pulses, selecting groups on a Δt × A₂/A₁ map and reviewing the original
+  waveforms. Export automatic classifications and manual tags to CSV.
 - MCA list-mode summaries show frame waits, pauses between reads and
   writer and preview queue peaks in the status tooltip and `.run.json`.
   The status distinguishes producer losses from frame count mismatches.

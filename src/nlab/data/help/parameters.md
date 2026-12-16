@@ -1043,6 +1043,54 @@ These regions are exploratory geometric cuts, not automatic neutron, gamma,
 alpha, or purity labels. Identifying populations requires suitable calibration
 and independent source/reference measurements.
 
+## Waveforms — pile-up {#waveform-pileup}
+
+1. In **Single**, put the baseline region on quiet samples before the pulse.
+   Include the first maximum in the short gate and extend the long gate past
+   the falling edge of the second maximum. Choose the pulse polarity or
+   check the current frame before using Auto. Auto resolves once per scan.
+   With no PSD selection, **Set gates from frame** replaces the shared
+   baseline and gates using the first rise and fall in the displayed frame.
+   It assumes quiet initial samples and extends Long to the frame end.
+   Check these gates before scanning. A single baseline sample always
+   gives zero RMS, leaving only the absolute ADC floor active.
+2. Open **Pile-up** and click **Detect**. An applied PSD selection limits the
+   scan to those original frames, including any earlier stride or limit.
+   Without a selection, the scan uses the channel's **Event stride** and
+   **Maximum events**. Changing the gates, thresholds or input clears the map.
+3. Use **All pairs** or draw a rectangle or polygon and **Apply selection**.
+   **Zoom to region** bins the original coordinates again for a closer view.
+   **Full map** restores the original scale. Colour shows log(1 + count).
+   Region membership uses exact coordinates, including points on the edge.
+4. **Previous** and **Next** show original frames with P1 and P2 markers.
+   Overlay, Persistence and Statistics follow the selected pairs while
+   Pile-up is open. Returning to PSD restores the parent selection.
+5. Choose or type a manual tag. **Tag frame** applies it to the displayed
+   frame and **Tag selection** to every selected pair. Apply an empty tag
+   to clear a label. Each channel keeps one manual tag per original frame
+   through rescans. **Export CSV** saves all frames in the current scan,
+   including those outside the map region. Export before closing the file
+   to keep the tags.
+
+The detector corrects each frame's baseline and polarity. Both peak height
+and prominence must reach the larger of **Floor** (default 5 ADC counts)
+and **Noise** times the baseline RMS (default 5 σ). P1 is the first
+qualifying maximum in Short. P2 is the first later qualifying peak before
+Long ends that passes **Min Δt** (default 8 ns) and **Min A₂/A₁** (default
+10%). Both maxima must have a falling edge within the recorded gate.
+
+Δt is the distance between maxima in whole samples times the sample period.
+A₁ is measured from baseline. A₂ is the rise from the preceding valley,
+clamped to baseline for an undershoot. The Y axis shows the ratio directly,
+so 0.5 means 50%. The estimate can be low on a steeply falling tail. Merged
+pulses without a resolved valley can be missed, and ringing can produce
+extra maxima. Inspect the traces before interpreting a pair as pile-up.
+
+CSV rows retain the zero-based frame number, sample positions, amplitudes,
+timing, detection settings and manual label. The automatic labels are
+`pileup` (resolved pair), `single` (no qualifying second peak), `no_primary`
+and `too_short`. Missing measurements have empty cells.
+
 ## Waveforms — source, frame, and sample period {#waveform-source}
 
 Source selects the recorded channel. Frame is the event index used for inspection,

@@ -109,17 +109,18 @@ class _Block:
         return values
 
 
-def _read_batches(
-    reader: MappedWaveformFile, request: PopulationRequest, check: Callable[[], None],
+def read_waveform_batches(
+    reader: MappedWaveformFile, source: int, frames: range | np.ndarray,
+    check: Callable[[], None],
 ) -> Iterator[np.ndarray]:
-    frames = request.frames
-    if request.index.caen_info is None:
-        width = request.index.ndma_frame_samples - SCOPE_TIMESTAMP_WORDS
+    """Yield owned float matrices for sorted, unique frame IDs in the requested order."""
+    if reader.index.caen_info is None:
+        width = reader.index.ndma_frame_samples - SCOPE_TIMESTAMP_WORDS
         step = max(1, min(1024, _BATCH_VALUES // width))
         # Read each file span once, even for irregular ROI matches. Individual
         # HDF5 row reads can repeatedly decompress the same multi-row chunks.
         # NDMA returns a mapped view, so only its completeness mask needs a cap.
-        span = step if request.index.hdf5 else _BATCH_VALUES
+        span = step if reader.index.hdf5 else _BATCH_VALUES
         pos = 0
         while pos < len(frames):
             check()
@@ -127,7 +128,7 @@ def _read_batches(
             first = int(indices[0])
             indices = indices[:np.searchsorted(indices, first + span)]
             length = int(indices[-1]) - first + 1
-            batch = reader.batch(first, length, source_index=request.source, sample_count=width)
+            batch = reader.batch(first, length, source_index=source, sample_count=width)
             try:
                 if length == len(indices):
                     data = batch.samples.astype(float)
@@ -144,7 +145,7 @@ def _read_batches(
     pending: list[np.ndarray] = []
     for frame in frames:
         check()
-        samples = reader.frame(int(frame), request.source).samples
+        samples = reader.frame(int(frame), source).samples
         if pending and (len(pending[0]) != len(samples)
                         or len(pending) * len(samples) >= _BATCH_VALUES):
             yield np.stack(pending, dtype=float)
@@ -158,7 +159,7 @@ def _blocks(
     reader: MappedWaveformFile, request: PopulationRequest, check: Callable[[], None],
 ) -> Iterator[_Block]:
     gates = request.settings
-    for pulses in _read_batches(reader, request, check):
+    for pulses in read_waveform_batches(reader, request.source, request.frames, check):
         if pulses.shape[1] < gates.long_end:
             continue
         baseline = pulses[:, gates.baseline_start:gates.baseline_end]

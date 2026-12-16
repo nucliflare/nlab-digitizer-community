@@ -377,6 +377,16 @@ uses one set of settings across the entire recording.
   **Align** keeps frame timing or sets time zero at the Short peak, an
   interpolated constant fraction or a fixed trigger level. Alignment is
   display-only and leaves PSD gates, original samples and exports intact.
+  In **Pile-up**, put the first peak inside Short and extend Long past the
+  second peak. **Set gates from frame** can estimate these shared gates
+  from a representative waveform before selecting a PSD region.
+  **Detect** scans the applied PSD selection or the channel
+  with the current stride and event limit. The map shows peak separation
+  Δt in ns against the second rise divided by the first amplitude (A₂/A₁).
+  Select a region to inspect original frames, compare their waveforms or
+  tag them together. **Export CSV** saves the current scan with automatic
+  detections and manual tags in separate columns. Manual tags are held in
+  memory until the file closes. The source recording stays unchanged.
 - **MCA Energy Calibration → File → Save draft** stores the selected
   channel's spectra, processing settings, reference points, energy unit,
   model and centroid width in JSON. **Open draft** restores editable inputs

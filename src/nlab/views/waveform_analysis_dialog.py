@@ -46,6 +46,7 @@ from nlab.analysis.waveform_fom_optimization import (
     WaveformFomOptimizationResult,
 )
 from nlab.analysis.waveform_mca_gates import GateTimingProposal, WaveformGateSource
+from nlab.analysis.waveform_pileup import PileupSource, suggest_pileup_gates
 from nlab.analysis.waveform_psd import (
     BaselineMethod,
     WaveformPsdResult,
@@ -73,6 +74,7 @@ from nlab.views.waveform_cluster_export_dialog import (
 )
 from nlab.views.waveform_cluster_selection import WaveformClusterSelection
 from nlab.views.waveform_mca_transfer_dialog import McaGateTransferTarget, WaveformMcaTransferDialog
+from nlab.views.waveform_pileup_panel import WaveformPileupPanel
 from nlab.views.waveform_population_panel import PopulationSource, WaveformPopulationPanel
 from nlab.views.waveform_spectrum_panel import (
     WaveformSpectrumPanel,
@@ -295,6 +297,16 @@ class WaveformAnalysisDialog(QDialog):
         self.analysis_tabs.addTab(self.psd_plot, "PSD")
         self.spectrum_panel = WaveformSpectrumPanel(self._spectrum_source, self)
         self.analysis_tabs.addTab(self.spectrum_panel, "Spectrum")
+        self.pileup_panel = WaveformPileupPanel(self._pileup_source, self.waveform_plot, self)
+        self.analysis_tabs.addTab(self.pileup_panel, "Pile-up")
+        self.pileup_panel.selection.frame_requested.connect(self._show_cluster_frame)
+        self.pileup_panel.gates_button.clicked.connect(self._set_pileup_gates)
+        self.pileup_panel.selection.selection_changed.connect(self._pileup_selection_changed)
+        self.analysis_tabs.currentChanged.connect(self._analysis_tab_changed)
+        for field in (self.sample_period, self.event_stride, self.maximum_events):
+            field.valueChanged.connect(self.pileup_panel.clear)
+        self.polarity_combo.currentIndexChanged.connect(self.pileup_panel.clear)
+        self.baseline_method.currentIndexChanged.connect(self.pileup_panel.clear)
         self.plot_splitter.addWidget(self.analysis_tabs)
         self.plot_splitter.setStretchFactor(0, 1)
         self.plot_splitter.setStretchFactor(1, 3)
@@ -397,16 +409,24 @@ class WaveformAnalysisDialog(QDialog):
         self._menu_button(analysis_menu, "&Cancel analysis", self.cancel_button)
 
         self.selection_menu = selection_menu = self.menu_bar.addMenu("&Selection")
-        cluster = self.cluster_selection
-        for label, button in (
-            ("&Rectangle", cluster.rectangle_button), ("&Polygon", cluster.polygon_button),
-            ("&Apply selection", cluster.apply_button), ("&Clear selection", cluster.clear_button),
-        ):
-            self._menu_button(selection_menu, label, button)
-        selection_menu.addSeparator()
-        self._menu_button(selection_menu, "&Previous waveform", cluster.previous_button)
-        self._menu_button(selection_menu, "&Next waveform", cluster.next_button)
-        self._menu_button(selection_menu, "Show a&verage waveform", cluster.average_button)
+        self._selection_actions: dict[WaveformClusterSelection, list[QAction]] = {}
+        for cluster in (self.cluster_selection, self.pileup_panel.selection):
+            first = len(selection_menu.actions())
+            for label, button in (
+                ("&Rectangle", cluster.rectangle_button), ("&Polygon", cluster.polygon_button),
+                ("&Apply selection", cluster.apply_button),
+                ("&Clear selection", cluster.clear_button),
+            ):
+                self._menu_button(selection_menu, label, button)
+            selection_menu.addSeparator()
+            self._menu_button(selection_menu, "&Previous waveform", cluster.previous_button)
+            self._menu_button(selection_menu, "&Next waveform", cluster.next_button)
+            if cluster is self.cluster_selection:
+                self._menu_button(selection_menu, "Show a&verage waveform", cluster.average_button)
+            else:
+                self._menu_button(selection_menu, "All &pairs", cluster.all_button)
+            self._selection_actions[cluster] = selection_menu.actions()[first:]
+        self._show_selection_actions(self.cluster_selection)
 
         self.view_menu = view_menu = self.menu_bar.addMenu("&View")
         self._menu_button(view_menu, "Show PSD &ROI", self.psd_plot.roi_checkbox)
@@ -848,6 +868,7 @@ class WaveformAnalysisDialog(QDialog):
         self._update_memory_estimate()
         if self._index is None or self.source_combo.currentIndex() < 0:
             return
+        self.pileup_panel.clear()
         self.population.set_source(None)
         self.cluster_selection.invalidate()
         self.spectrum_panel.clear()
@@ -862,6 +883,7 @@ class WaveformAnalysisDialog(QDialog):
         self._show_frame(0, reset_gates=True)
 
     def _cluster_selection_changed(self, frames: object) -> None:
+        self.pileup_panel.clear()
         self._toggle_cluster_average(False)
         self._selected_frame_indices = frames if isinstance(frames, np.ndarray) else None
         selected = self._selected_frame_indices
@@ -958,6 +980,104 @@ class WaveformAnalysisDialog(QDialog):
         if thread is not None:
             thread.deleteLater()
 
+    def _set_pileup_gates(self) -> None:
+        panel = self.pileup_panel
+        if self._selected_frame_indices is not None:
+            panel.status.setText("Clear the PSD selection before replacing shared gates.")
+            return
+        if self._frame is None:
+            panel.status.setText("Load a representative waveform first.")
+            return
+        if self._optimization_thread is not None or self._analysis_thread is not None:
+            panel.status.setText("Wait for PSD reconstruction or optimization to finish.")
+            return
+        try:
+            low, high, start, short, end = suggest_pileup_gates(
+                self._frame.samples, int(self.polarity_combo.currentData()),
+                str(self.baseline_method.currentData()), panel.thresholds(),
+            )
+        except ValueError as exc:
+            panel.status.setText(str(exc))
+            return
+        self.population.show_single()
+        panel.clear()
+        period = self.sample_period.value()
+        self._updating_gates = True
+        try:
+            self.baseline_region.setRegion((low * period, high * period))
+            self.gate_start_line.setPos(start * period)
+            self.short_end_line.setPos(short * period)
+            self.long_end_line.setPos(end * period)
+        finally:
+            self._updating_gates = False
+        self._on_gate_change_finished()
+        panel.status.setText("Check the baseline and Short around P1, then click Detect. "
+                             "Long now extends to the end of this frame.")
+
+    def _pileup_source(self) -> PileupSource | str:
+        selected = self._selected_frame_indices
+        if selected is not None and not len(selected):
+            return "The selected PSD region contains no waveforms."
+        source = self._spectrum_source()
+        if isinstance(source, str):
+            return source
+        if selected is not None and source.selected_frames is None:
+            return "Reconstruct PSD and apply the selection again."
+        frames: range | np.ndarray
+        if selected is None:
+            count = source.index.channels[source.source_index].frame_count
+            frames = range(0, count, source.stride)[:source.maximum_events or None]
+        else:
+            frames = selected
+        return PileupSource(source.index, source.source_index, frames, source.settings,
+                            source.sample_period_ns)
+
+    def _show_selection_actions(self, target: WaveformClusterSelection) -> None:
+        for cluster, actions in self._selection_actions.items():
+            for action in actions:
+                action.setVisible(cluster is target)
+
+    def _analysis_tab_changed(self) -> None:
+        active = self.analysis_tabs.currentWidget() is self.pileup_panel
+        self._show_selection_actions(
+            self.pileup_panel.selection if active else self.cluster_selection,
+        )
+        self.export_cluster_action.setText(
+            "&Export selected PSD cluster..." if active else "&Export selected cluster...",
+        )
+        if active:
+            self.cluster_selection.average_button.setChecked(False)
+        self.pileup_panel.set_active(active)
+        if self.pileup_panel.selected is not None:
+            if active and len(self.pileup_panel.selected):
+                matches = self.pileup_panel.selected
+                self.frame_spin.setReadOnly(True)
+                position = self.pileup_panel.selection.match_spin.value() - 1
+                self._show_cluster_frame(int(matches[position]))
+            else:
+                self._pileup_selection_changed()
+        elif self.pileup_panel.source is not None:
+            self._preview()
+
+    def _pileup_selection_changed(self) -> None:
+        matches = self._pileup_matches()
+        empty = matches is not None and not len(matches)
+        self.raw_curve.setVisible(not empty)
+        self.oriented_curve.setVisible(not empty)
+        self.frame_spin.setReadOnly(matches is not None or self._selected_frame_indices is not None)
+        if matches is None:
+            # Never expand a group view with All checked to the whole file.
+            self.population.show_single()
+            self._preview()
+        elif empty:
+            self.population.set_source(None)
+        # A nonempty selection immediately requests its first original frame.
+
+    def _pileup_matches(self) -> np.ndarray | None:
+        if self.analysis_tabs.currentWidget() is self.pileup_panel:
+            return self.pileup_panel.selected
+        return None
+
     def _spectrum_source(self) -> WaveformSpectrumSource | str:
         """Workbench state for the Spectrum tab, or why it cannot be computed yet."""
         if self._index is None or self._frame is None:
@@ -1009,6 +1129,7 @@ class WaveformAnalysisDialog(QDialog):
             self._frame = reader.frame(self.frame_spin.value(), self.source_combo.currentIndex())
         except (IndexError, OSError, ValueError) as exc:
             self.population.set_source(None)
+            self.pileup_panel.set_current_frame(-1)
             self.status.setText(f"Could not read waveform: {exc}")
             return
         samples = self._frame.samples
@@ -1033,6 +1154,7 @@ class WaveformAnalysisDialog(QDialog):
             self._updating_gates = previous_update_state
         self._preview()
         self.cluster_selection.set_current_frame(self.frame_spin.value())
+        self.pileup_panel.set_current_frame(self.frame_spin.value())
         self.waveform_plot.autoRange()
 
     def _set_default_gates(self, samples: np.ndarray) -> None:
@@ -1089,6 +1211,9 @@ class WaveformAnalysisDialog(QDialog):
         # navigation must not silently change that generation's interpretation.
         if self._selected_frame_indices is not None and self._last_report_context is not None:
             return self._last_report_context.settings.polarity
+        if (self.analysis_tabs.currentWidget() is self.pileup_panel
+                and self.pileup_panel.source is not None):
+            return self.pileup_panel.source.settings.polarity
         frame = self._frame
         if frame is None:
             return 1
@@ -1131,6 +1256,11 @@ class WaveformAnalysisDialog(QDialog):
     def _preview(self) -> None:
         if self._updating_gates:
             return
+        if self.pileup_panel.source is not None:
+            gates = self.pileup_panel.source.settings
+            if self._gate_indices() != (gates.baseline_start, gates.baseline_end, gates.gate_start,
+                                        gates.short_end, gates.long_end):
+                self.pileup_panel.clear()
         self._update_gate_transfer_action()
         self._invalidate_cluster_if_stale()
         if self._frame is None:
@@ -1152,10 +1282,14 @@ class WaveformAnalysisDialog(QDialog):
         oriented = charge.baseline + settings.polarity * (samples - charge.baseline)
         times = np.arange(len(samples), dtype=np.float64) * self.sample_period.value()
         self.oriented_curve.setData(times, oriented)
-        if self._index is not None:
+        matches = self._pileup_matches()
+        if matches is not None and not len(matches):
+            self.population.set_source(None)
+        elif self._index is not None:
             self.population.set_source(PopulationSource(
                 self._index, self.source_combo.currentIndex(), settings, self.sample_period.value(),
-                self.frame_spin.value(), self._selected_frame_indices,
+                self.frame_spin.value(),
+                matches if matches is not None else self._selected_frame_indices,
             ))
         if self._average is not None:
             average_times = np.arange(len(self._average.samples)) * self.sample_period.value()
@@ -1839,6 +1973,7 @@ class WaveformAnalysisDialog(QDialog):
         if not self._stop_cluster_export_sync():
             return
         self.memory_estimate.clear()
+        self.pileup_panel.close_file()
         self._stop_average_sync()
         self.spectrum_panel.clear()
         self._auto_preview_timer.stop()
@@ -1933,6 +2068,7 @@ class WaveformAnalysisDialog(QDialog):
     def close_without_prompt(self) -> None:
         if not self._stop_cluster_export_sync():
             return
+        self.pileup_panel.close_file()
         self.population.set_source(None)
         self._stop_average_sync()
         self.spectrum_panel.stop_sync()
@@ -1954,6 +2090,7 @@ class WaveformAnalysisDialog(QDialog):
         if not self._stop_cluster_export_sync():
             event.ignore()
             return
+        self.pileup_panel.close_file()
         self.population.set_source(None)
         self._stop_average_sync()
         self.spectrum_panel.stop_sync()
