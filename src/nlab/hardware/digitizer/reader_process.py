@@ -105,6 +105,8 @@ class DataQueue:
         self._condition = threading.Condition()
         self._closed = False
         self.dropped = 0
+        self.peak_items = 0
+        self.peak_ns = 0
 
     def put(self, item: object) -> None:
         with self._condition:
@@ -118,7 +120,11 @@ class DataQueue:
                 self._items.popleft()
                 self.dropped += 1
             self._items.append(item)
-            if len(self._items) * 4 >= self._max_items:
+            pending = len(self._items)
+            if pending > self.peak_items:
+                self.peak_items = pending
+                self.peak_ns = time.perf_counter_ns()
+            if pending * 4 >= self._max_items:
                 self._wake.set()
 
     def take(self, max_bytes: int) -> tuple[list[object], int]:

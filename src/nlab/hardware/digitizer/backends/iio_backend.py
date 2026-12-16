@@ -26,6 +26,7 @@ from ..dma import ScopeDmaGeometry
 from ..iio_listmode import IIO_LM_EVENT_DTYPE, VDPP_ZC_CALC_SCHEMA, copy_listmode_events
 from ..iio_scope_stream import IiodScopeStream
 from ..iiod_stream import IiodListModeStream
+from ..listmode_timing import ListModeTiming
 from ..mca_parameters import (
     FRAME_SAMPLES_MIN,
     LEGACY_PILEUP_LIMITS,
@@ -1606,6 +1607,7 @@ class IIODigitizerBackend(DigitizerBackend):
         if getattr(self, "_mca_dma_fault_latched", False):
             raise RuntimeError("MCA DMA fault is latched; acknowledge_mca_dma_recovery() required")
         self._close_mca_dma_buffer()
+        self._mca_dma_timing = ListModeTiming()
         self._mca_cleanup_errors = []
         self._mca_dma_stop_requested.clear()
         self._mca_dma_cancel_explained = False
@@ -1772,10 +1774,16 @@ class IIODigitizerBackend(DigitizerBackend):
         # Lets the stop watchdog distinguish a reader blocked without data
         # from one that is busy consuming or writing a backlog.
         self._mca_dma_refill_since = time.monotonic()
+        timing = getattr(self, "_mca_dma_timing", None)
+        started_ns = time.perf_counter_ns()
         try:
             while True:
                 try:
-                    return self._refill_lm_block(buf)
+                    size = self._refill_lm_block(buf)
+                    if (timing is not None and size == _LM_FRAME_BYTES
+                            and not self._mca_dma_stop_requested.is_set()):
+                        timing.received(started_ns, time.perf_counter_ns())
+                    return size
                 except OSError as exc:
                     if (
                         not self._lm_wait_timed_out(buf, exc.errno)
@@ -1783,6 +1791,8 @@ class IIODigitizerBackend(DigitizerBackend):
                     ):
                         raise
                     timeout_count += 1
+                    if timing is not None:
+                        timing.idle_timeouts += 1
                     if timeout_count == 1 or timeout_count % 15 == 0:
                         log.debug(
                             "IIO backend ch%d: MCA list-mode refill still "
@@ -2241,6 +2251,9 @@ class IIODigitizerBackend(DigitizerBackend):
             "cleanup_errors": list(getattr(self, "_mca_cleanup_errors", [])),
             "final_histogram_verified": False,  # A07 remains deferred.
         }
+        timing = getattr(self, "_mca_dma_timing", None)
+        if timing is not None:
+            status["refill_timing"] = timing.summary()
         errors: list[str] = []
         device = getattr(self, "_lm_status_device", None) or self._lm_frame
         for name in ("dma_fault", "dma_error_count", "completed_frames", "list_deadtime_raw",

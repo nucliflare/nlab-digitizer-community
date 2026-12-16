@@ -187,6 +187,20 @@ throughput errors and reported event losses from the existing counter polls.
 Use the counters and the final recording continuity result together. A zero
 dead-time readout alone cannot establish that every pulse was recorded.
 
+After **Stop**, hover over the MCA run status to inspect the longest frame
+wait and the longest gap between reads. The first wait for data and the STOP
+drain are excluded. Frame waits include time without a trigger. The 5 ms
+counts help locate pauses and do not determine continuity.
+
+For file recordings, the adjacent `.run.json` contains the same diagnostics.
+`refill_timing` uses the host's monotonic `perf_counter_ns` clock. Frame
+numbers start at one before START filtering. `writer_queue` samples the file
+queue every 64 frames and also counts full-queue timeouts. `preview_queue`
+tracks the reader's outgoing display queue when enabled. The PSD view has
+its own drop counter. Check producer loss (`list_deadtime_raw` compared with
+its pre-arm value) separately from completed and received frames. Every
+completed frame can arrive even when the producer had to drop events.
+
 Live coincidence analysis processes queued events independently of the 10 Hz
 display updates. Open **Energy matrix** to draw the latest full matrix.
 Live count axes leave headroom so small increases keep the scale steady.

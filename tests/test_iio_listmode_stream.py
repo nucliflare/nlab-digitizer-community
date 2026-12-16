@@ -25,6 +25,7 @@ from nlab.hardware.digitizer.backends.iio_backend import (
     IIODigitizerBackend,
 )
 from nlab.hardware.digitizer.iiod_stream import IiodListModeStream
+from nlab.hardware.digitizer.listmode_timing import ListModeTiming
 from tests._iiod_peer import _FakeSocket, _patch_connection
 
 _FRAME = 16384
@@ -249,11 +250,42 @@ def test_reader_keeps_waiting_across_server_timeouts_for_an_external_trigger(
         monkeypatch, b"-110\r\n" + b"-110\r\n" + _chunk(_payload(7), first=True),
     )
     backend = _stream_backend(monkeypatch, stream)
+    backend._mca_dma_timing = ListModeTiming()
 
     frame = backend.read_mca_dma_frame()
 
     np.testing.assert_array_equal(frame, _events(_payload(7)))
     assert not backend._mca_dma_fault_latched and backend._mca_dma_buf is stream
+    timing = backend.get_mca_dma_capture_status()["refill_timing"]
+    assert timing["frames"] == 1 and timing["idle_timeouts"] == 2
+    assert timing["waiting"]["max_ns"] == timing["between_reads"]["max_ns"] == 0
+
+
+def test_refill_timing_separates_wait_from_client_work_and_excludes_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream, _, _ = _fake_stream(monkeypatch, b"".join(
+        _chunk(_payload(n), first=n % 2 == 0) for n in range(4)
+    ))
+    backend = _stream_backend(monkeypatch, stream)
+    backend._mca_dma_timing = ListModeTiming()
+    ticks = iter((0, 100, 102, 111, 121, 122, 200, 300))
+    monkeypatch.setattr(backend_module, "time", SimpleNamespace(
+        monotonic=lambda: 0.0, perf_counter_ns=lambda: next(ticks) * 1_000_000,
+    ))
+    for n in range(4):
+        if n == 3:
+            backend._mca_dma_stop_requested.set()
+        assert backend._refill_mca_dma_buffer(stream) == _FRAME
+    timing = backend.get_mca_dma_capture_status()["refill_timing"]
+    assert timing["frames"] == 3
+    assert timing["first_frame_ns"] == 100_000_000
+    assert timing["last_frame_ns"] == 122_000_000
+    assert timing["waiting"] == dict(max_ns=9_000_000, start_ns=102_000_000, frame=2, over_5ms=1)
+    assert timing["between_reads"] == dict(
+        max_ns=10_000_000, start_ns=111_000_000, frame=3, over_5ms=1,
+    )
+    stream.close()
 
 
 def test_stop_watchdog_cancel_of_an_idle_stream_is_not_a_fault(

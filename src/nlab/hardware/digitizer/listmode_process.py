@@ -121,7 +121,15 @@ def _listmode_session(context: ChildContext, request: ListModeRequest) -> Mappin
     finally:
         progress = context.outbox.latest_progress
         context.result["records"] = progress if isinstance(progress, int) else 0
-        context.result["diagnostics"] = streamer.last_capture_diagnostics if streamer else None
+        diagnostics = streamer.last_capture_diagnostics if streamer else None
+        if events is not None and diagnostics is not None:
+            diagnostics["preview_queue"] = {
+                "capacity_frames": _DISPLAY_QUEUE_FRAMES,
+                "peak_frames": events.peak_items,
+                "peak_ns": events.peak_ns,
+                "dropped_frames": events.dropped,
+            }
+        context.result["diagnostics"] = diagnostics
         if backend is not None:
             try:
                 backend.close()

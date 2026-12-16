@@ -101,13 +101,31 @@ def test_dma_final_status_keeps_run_health_instead_of_stopped() -> None:
         duration_s=2,
         records=2048,
         continuity="verified",
-        diagnostics={"continuity_valid": True},
+        diagnostics={
+            "continuity_valid": True, "dma_error_count": 0,
+            "uri": "ip:" + "a" * 100,
+            "refill_timing": {
+                "frames": 2, "idle_timeouts": 0,
+                "waiting": {"max_ns": 10_400_000, "frame": 2, "over_5ms": 1},
+                "between_reads": {"max_ns": 500_000, "frame": 2, "over_5ms": 0},
+            },
+            "writer_queue": {"capacity_frames": 1024, "sampled_peak_frames": 10, "put_timeouts": 0},
+            "preview_queue": {"capacity_frames": 512, "peak_frames": 512, "dropped_frames": 2},
+        },
     )
 
     MCAController._on_dma_summary(controller, summary)
     MCAController._on_dma_finished(controller)
 
     label.setText.assert_called_once_with("Verified: 2,048 records, 1,024/s avg")
+    tooltip = label.setToolTip.call_args.args[0]
+    assert max(map(len, tooltip.splitlines())) <= 64
+    assert "a" * 100 in tooltip.replace("\n", "")
+    assert "Frame wait max 10.40 ms (frame 2), 1 over 5 ms" in tooltip
+    assert "Between reads max 0.50 ms" in tooltip
+    assert "File queue sampled peak 10/1024" in tooltip
+    assert "2 discarded from preview" in tooltip
+    assert "dma_error_count (cumulative): 0" in tooltip
     controller._finish_psd_capture.assert_called_once_with()
     assert events == ["wait:2000", "delete"]
     assert controller._dma_thread is None

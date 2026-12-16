@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import textwrap
 import time
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
@@ -2916,13 +2917,13 @@ class MCAController(QWidget):
             f"Channel {summary.channel}; {summary.mode.value}; {summary.duration_s:.1f} s",
             f"Continuity: {summary.continuity}",
         ]
-        details.extend(
-            f"{name}{' (cumulative)' if name == 'dma_error_count' else ''}: {value}"
-            for name, value in summary.diagnostics.items()
-        )
+        details.extend(summary.diagnostic_lines())
         if summary.sidecar_path is not None and summary.metadata_error is None:
             details.append(f"Run summary: {summary.sidecar_path}")
-        self.status.setToolTip("\n".join(details))
+        # A long path or server message can otherwise extend beyond the desktop.
+        self.status.setToolTip("\n".join(
+            textwrap.fill(line, width=64, break_on_hyphens=False) for line in details
+        ))
 
     @Slot()
     def _on_dma_finished(self) -> None:

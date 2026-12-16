@@ -1555,6 +1555,8 @@ class IIOMcaDmaStreamer:
             )
         continuity_valid = failure is None and diagnostics_available
         if writer is not None:
+            if (queue_stats := writer.queue_diagnostics()) is not None:
+                status["writer_queue"] = queue_stats
             try:
                 writer.close(complete=continuity_valid)
             except BaseException as exc:

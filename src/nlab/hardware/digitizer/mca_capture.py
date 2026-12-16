@@ -115,7 +115,7 @@ class McaRunSummary:
             # Carried over from an earlier session (L2), not lost in this one.
             detail += f"; earlier-session loss counter {dropped:,}"
         elif dropped:
-            detail += f"; {dropped:,} dropped"
+            detail += f"; {dropped:,} dropped by list-mode producer"
         stale = int(str(self.diagnostics.get("stale_frames_discarded", 0) or 0))
         if stale:
             detail += f"; {stale} stale frame(s) from an earlier session discarded"
@@ -132,6 +132,50 @@ class McaRunSummary:
         if self.metadata_error:
             detail += f"; summary not saved: {self.metadata_error}"
         return detail
+
+    def diagnostic_lines(self) -> list[str]:
+        """Format host timings separately from continuity and target counters."""
+        lines: list[str] = []
+        details: list[str] = []
+        saved = self.sidecar_path is not None and not self.metadata_error
+        for name, value in self.diagnostics.items():
+            if name == "refill_timing" and isinstance(value, dict):
+                if value["frames"] >= 2:
+                    for key, label in (
+                        ("waiting", "Frame wait"), ("between_reads", "Between reads"),
+                    ):
+                        interval = value[key]
+                        lines.append(
+                            f"{label} max {interval['max_ns'] / 1e6:.2f} ms "
+                            f"(frame {interval['frame']:,}), {interval['over_5ms']:,} over 5 ms"
+                        )
+                lines.append(f"Idle refill timeouts {value['idle_timeouts']:,}")
+            elif name == "writer_queue" and isinstance(value, dict):
+                lines.append(
+                    f"File queue sampled peak {value['sampled_peak_frames']}/"
+                    f"{value['capacity_frames']} frames, {value['put_timeouts']} enqueue timeouts"
+                )
+            elif name == "preview_queue" and isinstance(value, dict):
+                lines.append(
+                    f"Reader queue peak {value['peak_frames']}/{value['capacity_frames']} "
+                    f"frames, {value['dropped_frames']:,} discarded from preview"
+                )
+            elif saved and name == "parameters":
+                # The full register dump can fill a small screen on its own.
+                continue
+            elif saved and name == "producer_identity" and isinstance(value, dict):
+                details.append(
+                    f"Record schema {value.get('record_schema', 'unknown')} "
+                    f"({value.get('record_schema_source', 'unknown')})"
+                )
+                if value.get("decoder_selection"):
+                    details.append(str(value["decoder_selection"]))
+            elif name in {"cleanup_errors", "acquisition_profile"} and not value:
+                continue
+            else:
+                suffix = " (cumulative)" if name == "dma_error_count" else ""
+                details.append(f"{name}{suffix}: {value}")
+        return lines + details
 
     def write_sidecar(self) -> Path | None:
         """Save the same summary beside binary, HDF5, and ROOT captures.
@@ -175,6 +219,7 @@ _CANONICAL_EVENT_DTYPE = np.dtype(
 # channel. This absorbs file-system stalls before the refill loop blocks.
 _NO_EVENTS = np.empty(0, dtype=np.uint8)
 _WRITER_QUEUE_BATCHES = 1024
+_WRITER_DEPTH_INTERVAL = 64
 # HDF5 chunk = 8192 canonical events = 128 KiB, a good compression/IO unit.
 _HDF5_CHUNK_EVENTS = 8192
 # Flush (HDF5 resize + SWMR metadata flush, or one ROOT basket) per 64 Ki
@@ -437,6 +482,10 @@ class McaCaptureWriter:
         self._binary_header = binary_header
         self._client_record_schema = client_record_schema
         self._queue: queue.Queue[object] = queue.Queue(maxsize=_WRITER_QUEUE_BATCHES)
+        self._submitted = 0
+        self._queue_peak = 0
+        self._queue_peak_ns = 0
+        self._queue_timeouts = 0
         self._ready = threading.Event()
         self._done = threading.Event()
         self._error: tuple[int | None, str] | None = None
@@ -516,9 +565,31 @@ class McaCaptureWriter:
             self._raise_if_failed()
             try:
                 self._queue.put(item, timeout=_QUEUE_POLL_SECONDS)
+                # Sample occasionally to avoid taking the queue lock twice on every frame.
+                self._submitted += 1
+                if self._submitted % _WRITER_DEPTH_INTERVAL == 0:
+                    self._observe_depth(self._queue.qsize())
                 return
             except queue.Full:
-                continue
+                self._queue_timeouts += 1
+                self._observe_depth(self._queue.maxsize)
+
+    def _observe_depth(self, pending: int) -> None:
+        if pending > self._queue_peak:
+            self._queue_peak = pending
+            self._queue_peak_ns = time.perf_counter_ns()
+
+    def queue_diagnostics(self) -> dict[str, int] | None:
+        """Approximate occupancy after enqueue, never used for flow control."""
+        if self._submitted < _WRITER_DEPTH_INTERVAL and not self._queue_timeouts:
+            return None
+        return {
+            "capacity_frames": self._queue.maxsize,
+            "samples": self._submitted // _WRITER_DEPTH_INTERVAL,
+            "sampled_peak_frames": self._queue_peak,
+            "peak_ns": self._queue_peak_ns,
+            "put_timeouts": self._queue_timeouts,
+        }
 
     def close(self, *, complete: bool) -> None:
         try:

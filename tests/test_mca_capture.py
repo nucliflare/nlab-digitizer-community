@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +56,51 @@ def test_binary_writer_appends_raw_batches_without_changing_payload(tmp_path: Pa
     writer.close(complete=True)
 
     assert path.read_bytes() == b"header" + first.tobytes() + second.tobytes()
+
+
+def test_writer_samples_depth_without_changing_capture(tmp_path: Path) -> None:
+    path = tmp_path / "sampled.bin"
+    writer = McaCaptureWriter(
+        path=path, mode=McaDmaOutputMode.BINARY, configuration_yaml="", binary_header=b"",
+    )
+    events = _events(0)
+    try:
+        for _ in range(63):
+            writer.append(events.tobytes(), events)
+        assert writer.queue_diagnostics() is None
+        writer.append(events.tobytes(), events)
+        stats = writer.queue_diagnostics()
+        assert stats is not None and stats["samples"] == 1 and stats["put_timeouts"] == 0
+        assert 0 <= stats["sampled_peak_frames"] <= stats["capacity_frames"]
+    finally:
+        writer.close(complete=True)
+    assert path.read_bytes() == events.tobytes() * 64
+
+
+def test_full_queue_timeout_retains_frame_and_retries_once_space_is_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "retried.bin"
+    writer = McaCaptureWriter(
+        path=path, mode=McaDmaOutputMode.BINARY, configuration_yaml="", binary_header=b"",
+    )
+    events = _events(0)
+    original = writer._queue.put
+
+    def full_once(item: object, timeout: float) -> None:
+        monkeypatch.setattr(writer._queue, "put", original)
+        raise queue.Full
+
+    monkeypatch.setattr(writer._queue, "put", full_once)
+    try:
+        writer.append(events.tobytes(), events)
+    finally:
+        writer.close(complete=True)
+    stats = writer.queue_diagnostics()
+    assert stats is not None and stats["put_timeouts"] == 1
+    assert stats["sampled_peak_frames"] == stats["capacity_frames"]
+    assert stats["peak_ns"] > 0
+    assert path.read_bytes() == events.tobytes()
 
 
 def test_binary_writer_never_overwrites_an_existing_measurement(tmp_path: Path) -> None:
@@ -155,7 +201,13 @@ def test_run_summary_is_written_beside_each_capture_format(
         duration_s=2.0,
         records=2048,
         continuity="verified",
-        diagnostics={"continuity_valid": True, "list_deadtime_raw": 0},
+        diagnostics={
+            "continuity_valid": True, "list_deadtime_raw": 0,
+            "parameters": {"frame_samples": 124},
+            "producer_identity": {
+                "record_schema": "unknown", "decoder_selection": "deployment unverified",
+            },
+        },
     )
 
     sidecar = summary.write_sidecar()
@@ -166,6 +218,10 @@ def test_run_summary_is_written_beside_each_capture_format(
     assert document["format"] == "nlab-mca-run-summary-v1"
     assert document["average_rate_hz"] == 1024
     assert document["continuity"] == "verified"
+    assert document["diagnostics"] == summary.diagnostics
+    details = "\n".join(summary.diagnostic_lines())
+    assert "parameters:" not in details and "deployment unverified" in details
+    assert "Record schema unknown" in details
     with pytest.raises(FileExistsError):
         summary.write_sidecar()
 

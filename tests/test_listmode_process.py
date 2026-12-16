@@ -224,7 +224,11 @@ def test_reader_main_stops_capture_when_the_gui_process_disappears(
     assert stops == [None]
     received = sum(len(item) for m in messages if m[0] == "data" for item in m[1])
     assert received == finished["records"] * IIO_LM_EVENT_DTYPE.itemsize
-    assert finished["diagnostics"] == {"continuity_valid": True}
+    preview = finished["diagnostics"]["preview_queue"]
+    assert 0 < preview["peak_frames"] <= preview["capacity_frames"] == 512
+    assert preview["peak_ns"] > 0
+    assert preview["dropped_frames"] == 0
+    assert finished["diagnostics"] == {"continuity_valid": True, "preview_queue": preview}
 
 
 def test_reader_process_modules_do_not_import_qt() -> None:

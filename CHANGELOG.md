@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- MCA list-mode summaries show frame waits, pauses between reads and
+  writer and preview queue peaks in the status tooltip and `.run.json`.
+  The status distinguishes producer losses from frame count mismatches.
 - Tools → Coincidence Offline Workbench reads a completed session manifest
   or a pair of native list-mode files. It supports recalculation with edited
   settings, timing fits, gated projections and HDF5 or ROOT matrix export.
