@@ -59,6 +59,7 @@ def test_fom_vs_energy_fits_slices_of_the_loaded_matrix(
     readback.energy_fom_action.trigger()
     dialog = readback._energy_fom_dialog
     assert dialog is not None and dialog.isVisible()
+    qtbot.waitUntil(lambda: dialog.last_result is not None, timeout=10000)
 
     result = dialog.last_result
     assert result is not None
@@ -74,6 +75,7 @@ def test_fom_vs_energy_fits_slices_of_the_loaded_matrix(
     dialog.slices_spin.setValue(3)
     dialog.spacing_combo.setCurrentIndex(dialog.spacing_combo.findData("width"))
     dialog.fit_button.click()
+    qtbot.waitUntil(lambda: dialog.last_result is not None, timeout=10000)
     assert dialog.last_result is not None and len(dialog.last_result.slices) == 3
     assert dialog.table.rowCount() == 4
     copied = dialog.copy_table()
@@ -85,7 +87,9 @@ def test_csv_report_and_rebuild(
 ) -> None:
     readback.energy_fom_action.trigger()
     dialog = readback._energy_fom_dialog
-    assert dialog is not None and dialog.last_result is not None
+    assert dialog is not None
+    qtbot.waitUntil(lambda: dialog.last_result is not None, timeout=10000)
+    assert dialog.last_result is not None
 
     target = tmp_path / "slices"
     chooser = Mock(return_value=(str(target), ""))
@@ -108,6 +112,7 @@ def test_csv_report_and_rebuild(
         lambda request, _folder: captured.append(request) or Mock(directory=tmp_path),
     )
     readback._download_report()
+    qtbot.waitUntil(lambda: not readback._report_task.busy)
     assert captured and captured[0].energy_fom is dialog.last_result  # type: ignore[attr-defined]
 
     # Rebuilding the matrix forgets slices fitted to the old one.
@@ -130,6 +135,7 @@ def test_best_slice_becomes_the_readback_roi_and_is_refitted(
     readback.energy_fom_action.trigger()
     dialog = readback._energy_fom_dialog
     assert dialog is not None
+    qtbot.waitUntil(lambda: dialog.last_result is not None, timeout=10000)
     best = dialog.best_slice()
     assert best is not None and best.fit is not None and best.trusted
     assert dialog.best_button.isEnabled()
@@ -152,11 +158,14 @@ def test_best_slice_becomes_the_readback_roi_and_is_refitted(
     assert f"Sent slice {row + 1}" in dialog.summary.text()
 
 
-def test_best_slice_button_needs_a_trusted_fit(readback: PsdReadbackDialog) -> None:
+def test_best_slice_button_needs_a_trusted_fit(
+    readback: PsdReadbackDialog, qtbot: QtBot,
+) -> None:
     readback.energy_fom_action.trigger()
     dialog = readback._energy_fom_dialog
     assert dialog is not None
     dialog.minimum_spin.setValue(10_000_000)  # no slice has enough events to fit
     dialog.fit_button.click()
+    qtbot.waitUntil(lambda: dialog.last_result is not None, timeout=10000)
     assert dialog.best_slice() is None
     assert not dialog.best_button.isEnabled()

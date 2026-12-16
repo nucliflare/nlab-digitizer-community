@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -869,6 +870,11 @@ def _export(
         coincidence_module, "QFileDialog", SimpleNamespace(getSaveFileName=save_dialog)
     )
     controller._export_matrix()
+    deadline = time.monotonic() + 10
+    while controller._export_task.busy and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.005)
+    assert not controller._export_task.busy
     assert path.exists(), controller.status.text()
     if root:
         with uproot.open(path) as exported:

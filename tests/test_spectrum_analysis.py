@@ -200,6 +200,23 @@ def test_native_csv_round_trip_preserves_energy_counts_and_variance(tmp_path: Pa
     assert loaded.history == ("scale(0.5)",)
 
 
+def test_csv_numeric_and_quoted_imports_agree_and_reject_bad_rows(tmp_path: Path) -> None:
+    path = tmp_path / "spectrum.csv"
+    for quote in ("", '"'):
+        path.write_text(
+            "channel;counts;variance\n"
+            f"0;{quote}1.25e2{quote};34.5\n1;{quote}0{quote};2\n",
+            encoding="utf-8",
+        )
+        spectrum = load_csv_spectrum(path)
+        np.testing.assert_array_equal(spectrum.counts, [125, 0])
+        np.testing.assert_array_equal(spectrum.variances, [34.5, 2])
+    for row in ("1,2,3", "1,3#4", "1,NaN"):
+        path.write_text(f"channel,counts\n0,1\n{row}\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_csv_spectrum(path)
+
+
 def test_plain_counts_csv_and_ascii_spe_import(tmp_path: Path) -> None:
     csv_path = tmp_path / "plain.csv"
     csv_path.write_text("counts\n1\n2\n3\n", encoding="utf-8")

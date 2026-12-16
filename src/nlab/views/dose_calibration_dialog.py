@@ -72,6 +72,11 @@ _MCA_STAT_FIELDS = (
     "mca_acquisition_elapsed_s",
 )
 _MCA_DIFFERENTIAL_FIELDS = (
+    "mca_interval_status",
+    "mca_interval_s",
+    "mca_snapshot_age_s",
+    "mca_accumulation_id",
+    "mca_reference_changed",
     "mca_differential_total_counts",
     "mca_roi_enabled",
     "mca_roi_low_channel",
@@ -240,7 +245,8 @@ class DoseCalibrationDialog(QDialog):
         make_tool_window(self)
         self._sources = tuple(sources)
         self._writer: DoseCalibrationCsvWriter | None = None
-        self._previous_histogram: np.ndarray | None = None
+        self._previous_mca: McaDoseCalibrationSnapshot | None = None
+        self._reference_changed_ns = 0
         self._started_monotonic = 0.0
         self._last_sample_monotonic = 0.0
         self._row_count = 0
@@ -418,6 +424,12 @@ class DoseCalibrationDialog(QDialog):
         self._refresh_plot_options()
 
     def _commit_reference_fields(self, *_args: object) -> None:
+        if (
+            self._committed_dose_rate != self.dose_rate.value()
+            or self._committed_dose_unit != self.dose_unit.currentText()
+            or self._committed_source_label != self.source_label.text().strip()
+        ):
+            self._reference_changed_ns = time.monotonic_ns()
         self._committed_dose_rate = float(self.dose_rate.value())
         self._committed_dose_unit = self.dose_unit.currentText()
         self._committed_source_label = self.source_label.text().strip()
@@ -561,7 +573,7 @@ class DoseCalibrationDialog(QDialog):
             return
 
         snapshot = self._source().mca.dose_calibration_snapshot()
-        self._previous_histogram = None if snapshot is None else snapshot.histogram.copy()
+        self._previous_mca = snapshot
         self._started_monotonic = time.monotonic()
         self._last_sample_monotonic = self._started_monotonic
         self._row_count = 0
@@ -666,19 +678,45 @@ class DoseCalibrationDialog(QDialog):
         row["mca_roi_enabled"] = roi is not None
         row["mca_roi_low_channel"] = "" if roi is None else roi[0]
         row["mca_roi_high_channel"] = "" if roi is None else roi[1]
-        previous = self._previous_histogram
+        previous = self._previous_mca
+        self._previous_mca = snapshot
+        row["mca_differential_total_counts"] = ""
+        row["mca_differential_roi_counts"] = ""
+        row["mca_interval_s"] = ""
+        row["mca_interval_status"] = "missing"
         if snapshot is None:
-            row["mca_differential_total_counts"] = ""
-            row["mca_differential_roi_counts"] = ""
             return
-        self._previous_histogram = snapshot.histogram.copy()
-        if previous is None or previous.shape != snapshot.histogram.shape:
-            row["mca_differential_total_counts"] = ""
-            row["mca_differential_roi_counts"] = ""
+        current_ns = snapshot.read_at_ns
+        row["mca_accumulation_id"] = snapshot.epoch
+        if current_ns is not None:
+            row["mca_snapshot_age_s"] = (time.monotonic_ns() - current_ns) / 1e9
+        if previous is None:
+            row["mca_interval_status"] = "baseline"
+            return
+        if (
+            previous.epoch != snapshot.epoch
+            or previous.histogram.shape != snapshot.histogram.shape
+            or previous.acquisition_elapsed_s > snapshot.acquisition_elapsed_s
+        ):
+            row["mca_interval_status"] = "reset"
+            return
+        row["mca_interval_status"] = "unverified"
+        if current_ns is not None and previous.read_at_ns is not None:
+            if current_ns <= previous.read_at_ns:
+                row["mca_interval_status"] = "stale"
+                self._previous_mca = previous
+                return
+            row["mca_interval_status"] = "fresh"
+            row["mca_interval_s"] = (current_ns - previous.read_at_ns) / 1e9
+            row["mca_reference_changed"] = (
+                previous.read_at_ns < self._reference_changed_ns <= current_ns
+            )
+        if np.any(snapshot.histogram < previous.histogram):
+            row["mca_interval_status"] = "discontinuity"
             return
         integrals = differential_spectrum_integrals(
             snapshot.histogram,
-            previous,
+            previous.histogram,
             roi,
         )
         row["mca_differential_total_counts"] = integrals.total_counts
@@ -753,7 +791,7 @@ class DoseCalibrationDialog(QDialog):
         self._writer = None
         if writer is not None:
             writer.close()
-        self._previous_histogram = None
+        self._previous_mca = None
         self._set_recording_controls(False)
         self.status.setText(message)
 

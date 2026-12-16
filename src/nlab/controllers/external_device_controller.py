@@ -3,11 +3,13 @@ from __future__ import annotations
 import logging
 import math
 from collections import deque
+from typing import override
 
 import pyqtgraph as pg
 from nlab_modbus.core.base_modbus_device import BaseModbusDevice
 from nlab_modbus.core.register_specs import RegisterSpec, RegisterType
 from PySide6.QtCore import QLocale, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -15,6 +17,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QSizePolicy,
     QSpinBox,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QWidget,
@@ -29,9 +32,8 @@ from nlab.workers.worker_thread import create_worker_thread, join_worker_thread
 
 log = logging.getLogger(__name__)
 
-_SETTINGS_COLUMN_MAX_WIDTHS = (180, 96, 96)
-_TELEMETRY_COLUMN_MAX_WIDTHS = (180, 96, 58, 48)
 _CURRENT_TO_UA = {"A": 1e6, "mA": 1e3, "uA": 1.0, "µA": 1.0, "μA": 1.0}
+_UNIT_SYMBOLS = {"degC": "°C", "mV/degC": "mV/°C", "uA": "µA"}
 
 
 def _is_boolean_spec(spec: RegisterSpec) -> bool:
@@ -128,12 +130,21 @@ def _value_placeholder(spec: RegisterSpec) -> str:
     """Widest value this register can show, used to pre-size the Value column.
 
     Telemetry text is filled in after the first poll, but the column width is
-    frozen (see _shrink_table_to_contents) right after the table is built —
+    frozen (see _size_register_tables) right after the table is built —
     sizing it from an empty string would later clip real, wider readings.
     """
     lo = spec.min * spec.scale if spec.scale != 1.0 else spec.min
     hi = spec.max * spec.scale if spec.scale != 1.0 else spec.max
     return max(_format_register_value(lo), _format_register_value(hi), key=len)
+
+
+class _UnitDelegate(QStyledItemDelegate):
+    """Use typographic symbols in the view while retaining the Modbus unit string."""
+
+    @override
+    def displayText(self, value: object, locale: QLocale | QLocale.Language) -> str:
+        text = super().displayText(value, locale)
+        return _UNIT_SYMBOLS.get(text, text)
 
 
 class ExternalDeviceController(QWidget):
@@ -214,14 +225,7 @@ class ExternalDeviceController(QWidget):
 
         self._populate_settings_rows()
         self._populate_telemetry_rows()
-        self._shrink_table_to_contents(
-            self.ui.settingsTable,
-            _SETTINGS_COLUMN_MAX_WIDTHS,
-        )
-        self._shrink_table_to_contents(
-            self.ui.telemetryTable,
-            _TELEMETRY_COLUMN_MAX_WIDTHS,
-        )
+        self._size_register_tables()
         for row in range(self.ui.telemetryTable.rowCount()):
             item = self.ui.telemetryTable.item(row, 1)
             if item is not None:
@@ -229,58 +233,70 @@ class ExternalDeviceController(QWidget):
 
     @staticmethod
     def _configure_table(table: QTableWidget) -> None:
+        table.setStyleSheet(theme.external_table_style())
         font = table.font()
         if font.pointSizeF() > 0:
-            font.setPointSizeF(max(8.0, font.pointSizeF() - 1.0))
+            font.setPointSizeF(max(8.0, font.pointSizeF() - 0.5))
         elif font.pixelSize() > 0:
             font.setPixelSize(max(10, font.pixelSize() - 1))
         table.setFont(font)
+        table.setShowGrid(False)
+        table.setAlternatingRowColors(True)
         table.horizontalHeader().setFont(font)
         table.setTextElideMode(Qt.TextElideMode.ElideRight)
         table.setWordWrap(False)
         table.verticalHeader().setVisible(False)
-        header_view = table.horizontalHeader()
-        for col in range(table.columnCount()):
-            header_view.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setHighlightSections(False)
+        register_header = table.horizontalHeaderItem(0)
+        assert register_header is not None
+        register_header.setTextAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+
+    def _size_register_tables(self) -> None:
+        """Align both Register columns once, before live readings replace the placeholders."""
+        settings, telemetry = self.ui.settingsTable, self.ui.telemetryTable
+        value_header = telemetry.horizontalHeaderItem(1)
+        assert value_header is not None
+        value_header.setTextAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        for table, minimum in ((settings, 31), (telemetry, 25)):
+            table.resizeColumnsToContents()
+            rows = table.verticalHeader()
+            rows.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+            height = max((table.sizeHintForRow(i) for i in range(table.rowCount())), default=0)
+            rows.setDefaultSectionSize(max(minimum, height))
+            header_height = table.horizontalHeader().sizeHint().height()
+            table.setFixedHeight(header_height + rows.length() + 2 * table.frameWidth())
+            table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        # Reserve the same space after Register in both tables. Telemetry
+        # shares that space between the reading, its unit and the Plot checkbox.
+        settings_unit = min(96, max(64, settings.columnWidth(2)))
+        telemetry_unit = min(62, max(48, telemetry.columnWidth(2)))
+        plot = min(54, max(44, telemetry.columnWidth(3)))
+        reserved = max(
+            min(112, max(106, settings.columnWidth(1))) + settings_unit,
+            min(100, max(78, telemetry.columnWidth(1))) + telemetry_unit + plot,
+        )
+        for table, trailing in ((settings, (settings_unit,)), (telemetry, (telemetry_unit, plot))):
+            header = table.horizontalHeader()
+            header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+            table.setColumnWidth(1, reserved - sum(trailing))
+            for col, width in enumerate(trailing, start=2):
+                table.setColumnWidth(col, width)
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            table.setMinimumWidth(144 + reserved + 2 * table.frameWidth())
+            table.setItemDelegateForColumn(2, _UnitDelegate(table))
 
     @staticmethod
-    def _shrink_table_to_contents(
-        table: QTableWidget,
-        maximum_widths: tuple[int, ...],
-    ) -> None:
-        """Size the table to compact, bounded columns so it doesn't stretch.
-
-        Without this, QTableWidget's default Expanding size policy makes it
-        fill all leftover vertical space in the layout — wasted, since these
-        tables have a small, fixed row count set once at construction.
-
-        Columns are measured once with ResizeToContents and bounded by their
-        per-column caps. Value, Unit, and Plot remain fixed while Register
-        stretches to use any spare group-box width. Full register labels remain
-        available in tooltips when the view elides them. Leaving every column
-        in ResizeToContents can make checkbox state changes recalculate widths.
-        """
-        if len(maximum_widths) != table.columnCount():
-            raise ValueError("Each table column needs a maximum width")
-
-        table.resizeColumnsToContents()
-        table.resizeRowsToContents()
-        header_view = table.horizontalHeader()
-        widths = [
-            min(table.columnWidth(col), maximum_widths[col])
-            for col in range(table.columnCount())
-        ]
-        for col, w in enumerate(widths):
-            header_view.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
-            table.setColumnWidth(col, w)
-        header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        width = sum(widths) + table.frameWidth() * 2
-        height = table.horizontalHeader().height()
-        height += sum(table.rowHeight(r) for r in range(table.rowCount()))
-        height += table.frameWidth() * 2
-        table.setMinimumWidth(width)
-        table.setFixedHeight(height)
-        table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    def _unit_item(spec: RegisterSpec) -> QTableWidgetItem:
+        item = QTableWidgetItem(spec.unit or "")
+        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        if theme.colors().mode is not theme.ThemeMode.CLASSIC:
+            item.setForeground(QColor(theme.colors().text_muted))
+        return item
 
     def _implemented_registers(self) -> frozenset[str] | None:
         """Register names the board's firmware implements; None lists the whole map.
@@ -346,7 +362,7 @@ class ExternalDeviceController(QWidget):
             label_item = QTableWidgetItem(label)
             label_item.setToolTip(f"{label}\nModbus register: {name}")
             self.ui.settingsTable.setItem(row, 0, label_item)
-            self.ui.settingsTable.setItem(row, 2, QTableWidgetItem(spec.unit or ""))
+            self.ui.settingsTable.setItem(row, 2, self._unit_item(spec))
             self.ui.settingsTable.setCellWidget(row, 1, self._make_editor(name, spec))
             self._row_by_name[f"settings:{name}"] = row
 
@@ -358,12 +374,16 @@ class ExternalDeviceController(QWidget):
             label_item = QTableWidgetItem(label)
             label_item.setToolTip(f"{label}\nModbus register: {name}")
             self.ui.telemetryTable.setItem(row, 0, label_item)
-            self.ui.telemetryTable.setItem(row, 1, QTableWidgetItem(_value_placeholder(spec)))
-            self.ui.telemetryTable.setItem(row, 2, QTableWidgetItem(spec.unit or ""))
+            value = QTableWidgetItem(_value_placeholder(spec))
+            value.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.ui.telemetryTable.setItem(row, 1, value)
+            self.ui.telemetryTable.setItem(row, 2, self._unit_item(spec))
             self._row_by_name[f"telemetry:{name}"] = row
 
             self._plot_colors[name] = pg.intColor(row, hues=max(len(specs), 1))
             checkbox = QCheckBox()
+            checkbox.setAccessibleName(f"Plot {label}")
+            checkbox.setToolTip(f"Plot {label}")
             checkbox.toggled.connect(lambda checked, n=name: self._on_plot_toggled(n, checked))
             self.ui.telemetryTable.setCellWidget(row, 3, checkbox)
 
@@ -407,6 +427,7 @@ class ExternalDeviceController(QWidget):
     def _make_editor(self, name: str, spec: RegisterSpec) -> QAbstractSpinBox | QCheckBox:
         if _is_boolean_spec(spec):
             box = QCheckBox()
+            box.setAccessibleName(_label_for(name))
             box.toggled.connect(lambda v, n=name: self._on_setting_changed(n, int(v)))
             return box
         editor: QAbstractSpinBox
@@ -428,6 +449,7 @@ class ExternalDeviceController(QWidget):
                 lambda n=name, e=int_editor: self._on_setting_changed(n, e.value())
             )
             editor = int_editor
+        editor.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         return editor
 
     # ------------------------------------------------------------------
@@ -672,7 +694,6 @@ class ExternalDeviceController(QWidget):
             if item is None:
                 continue
             item.setText(_format_register_value(value))
-            item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
             curve = self._plot_curves.get(name)
             if curve is None:

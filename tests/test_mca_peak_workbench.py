@@ -154,11 +154,14 @@ def test_replay_adds_both_channels_with_one_peak_search(qtbot, monkeypatch):
         for k in (0, 1)
     ]
     suggest = Mock(wraps=dialog._suggest_peaks)
+    render = Mock(wraps=dialog._render)
+    monkeypatch.setattr(dialog, "_render", render)
     monkeypatch.setattr(dialog, "_suggest_peaks", suggest)
     dialog.add_spectra(spectra)
     assert dialog._current_spectrum() is spectra[-1]
     assert dialog.source_list.count() == 2
     suggest.assert_called_once_with()
+    render.assert_called_once_with()
     dialog.close_without_prompt()
 
 
@@ -851,6 +854,7 @@ def test_spectrum_load_shows_n42_import_warnings(
     qtbot.addWidget(dialog)
 
     dialog._load_files()
+    qtbot.waitUntil(lambda: not dialog._load_task.busy)
 
     spectrum = dialog._current_spectrum()
     assert spectrum is not None and spectrum.energy_kev is None

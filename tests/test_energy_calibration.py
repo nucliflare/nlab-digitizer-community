@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pytest
-from PySide6.QtWidgets import QMainWindow
+from PySide6.QtWidgets import QFileDialog, QMainWindow
 from pytestqt.qtbot import QtBot
 
 from nlab.analysis.energy_calibration import (
@@ -290,3 +291,48 @@ def test_energy_calibration_action_is_in_tools_menu(qtbot: QtBot) -> None:
 
     assert ui.actionEnergyCalibration in ui.menuTools.actions()
     assert ui.actionEnergyCalibration not in ui.menuDeveloper.actions()
+
+
+def test_editable_draft_preserves_spectra_seeds_and_unassigned_lines(
+    qtbot: QtBot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nlab.views.energy_calibration_dialog import _read_draft
+
+    controller = _FakeMcaController(0, _snapshot("A", 8))
+    dialog = EnergyCalibrationDialog([controller])
+    qtbot.addWidget(dialog)
+    dialog.centroid_half_width.setValue(7)
+    dialog._add_point(8.25)
+    first = dialog._workspace()
+    assert first is not None
+    first.points[0].energy_kev = 511.0
+    controller._snapshot = _snapshot("B", 21)
+    dialog._load_current(replace=False)
+    dialog._add_point(21.3)
+    path = tmp_path / "draft.json"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(path), ""))
+    dialog.save_draft_action.trigger()
+    qtbot.waitUntil(lambda: not dialog._draft_task.busy)
+    assert path.is_file(), dialog.snapshot_status.text()
+    dialog.close_without_prompt()
+    with pytest.raises(ValueError, match="channel"):
+        _read_draft(path, 1)
+    reopened = EnergyCalibrationDialog([controller])
+    qtbot.addWidget(reopened)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
+    reopened.open_draft_action.trigger()
+    qtbot.waitUntil(lambda: not reopened._draft_task.busy)
+    restored = reopened._workspace()
+    assert restored is not None and restored.dirty, reopened.snapshot_status.text()
+    assert [s.label for s in restored.snapshots] == ["A", "B"]
+    assert [p.seed_channel for p in restored.points] == [8.25, 21.3]
+    assert [p.energy_kev for p in restored.points] == [511.0, None]
+    assert reopened.centroid_half_width.value() == 7
+    for original, spectrum, point in zip(first.snapshots, restored.snapshots,
+                                         restored.points, strict=True):
+        assert spectrum.snapshot_id == point.snapshot_id == original.snapshot_id
+        assert spectrum.fingerprint == point.fingerprint == original.fingerprint
+        np.testing.assert_array_equal(spectrum.counts, original.counts)
+        assert not spectrum.counts.flags.writeable
+    assert controller.energy_calibration is None
+    reopened.close_without_prompt()

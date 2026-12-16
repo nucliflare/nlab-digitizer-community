@@ -69,7 +69,7 @@ class TimingValidationDialog(QDialog):
         self.offset_ns.valueChanged.connect(
             lambda value: QSettings().setValue(_OFFSET_SETTINGS_KEY, value)
         )
-        form.addRow("B time offset", self.offset_ns)
+        form.addRow("B time offset (Δt = B + offset − A)", self.offset_ns)
         self.search_window_ns = QSpinBox(self)
         self.search_window_ns.setRange(8, 80_000)
         self.search_window_ns.setSingleStep(8)
@@ -188,6 +188,7 @@ class TimingValidationDialog(QDialog):
                 if result.same_device_metadata
                 else "Device identity unavailable in one or both captures."
             )
+            + (" Session IDs match." if result.session_id else " Shared start unverified.")
         )
 
     def _on_thread_finished(self) -> None:

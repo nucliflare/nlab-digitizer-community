@@ -268,3 +268,31 @@ def test_dose_calibration_action_is_in_tools_menu(qtbot: QtBot) -> None:
     ui.setupUi(window)
 
     assert ui.actionDoseCalibration in ui.menuTools.actions()
+
+
+def test_logger_distinguishes_stale_zero_and_reset(qtbot: QtBot, tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    snap = replace(_mca_snapshot([100, 4]), read_at_ns=1_000_000_000, epoch=1)
+    source = _McaSource(snap)
+    dialog = DoseCalibrationDialog([DoseCalibrationChannelSource("CH0", source)])
+    qtbot.addWidget(dialog)
+    path = tmp_path / "fresh.csv"
+    dialog.output_path.setText(str(path))
+    dialog.save_mca_differential.setChecked(True)
+    dialog.interval_ms.setValue(60_000)
+    dialog._start_recording()
+    dialog._record_row()
+    source.snapshot = replace(snap, read_at_ns=2_000_000_000)
+    dialog._record_row()
+    source.snapshot = replace(_mca_snapshot([5, 7]), read_at_ns=3_000_000_000, epoch=2)
+    dialog._record_row()
+    dialog._stop_recording()
+    with path.open(encoding="utf-8", newline="") as stream:
+        stale, fresh, reset = list(csv.DictReader(stream))
+    assert stale["mca_interval_status"] == "stale"
+    assert stale["mca_differential_total_counts"] == ""
+    assert fresh["mca_differential_total_counts"] == "0"
+    assert float(fresh["mca_interval_s"]) == 1.0
+    assert reset["mca_interval_status"] == "reset"
+    assert reset["mca_differential_total_counts"] == ""

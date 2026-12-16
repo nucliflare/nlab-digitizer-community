@@ -41,6 +41,7 @@ from nlab.analysis.psd_energy_fom import (
     write_energy_fom_csv,
 )
 from nlab.views import theme
+from nlab.views.background_task import BackgroundTask
 from nlab.views.numeric_controls import keep_enter_in_fields
 from nlab.views.tooltips import wrap_widget_tooltips
 from nlab.views.window_flags import make_tool_window
@@ -78,6 +79,7 @@ class PsdEnergyFomDialog(QDialog):
         self.setWindowTitle("PSD FOM vs Energy")
         self.resize(980, 700)
         self._source = source
+        self._fit_task = BackgroundTask(self)
         self.last_result: PsdEnergyFomResult | None = None
         self.default_csv_path: Path | None = None
         self._build_ui()
@@ -182,6 +184,10 @@ class PsdEnergyFomDialog(QDialog):
         root.addLayout(buttons)
 
         self.fit_button.clicked.connect(self.refit)
+        self.finished.connect(self._fit_task.cancel)
+        self.slices_spin.valueChanged.connect(self._settings_changed)
+        self.spacing_combo.currentIndexChanged.connect(self._settings_changed)
+        self.minimum_spin.valueChanged.connect(self._settings_changed)
         self.copy_button.clicked.connect(self.copy_table)
         self.save_button.clicked.connect(self._save_csv)
         self.best_button.clicked.connect(self._send_best_slice)
@@ -189,6 +195,10 @@ class PsdEnergyFomDialog(QDialog):
         self._set_result(None, "Press Fit slices to fit the energy slices.")
         keep_enter_in_fields(self)
         wrap_widget_tooltips(self)
+
+    @property
+    def fitting(self) -> bool:
+        return self._fit_task.busy
 
     def refit(self) -> bool:
         """Fit the slices of the readback's current matrix; False if unavailable."""
@@ -199,19 +209,24 @@ class PsdEnergyFomDialog(QDialog):
                 spacing="width" if self.spacing_combo.currentData() == "width" else "counts",
                 minimum_events=self.minimum_spin.value(),
             )
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            try:
-                result = fit_energy_slices(request)
-            finally:
-                QApplication.restoreOverrideCursor()
         except ValueError as error:
-            self._set_result(None, f"FOM versus energy is unavailable: {error}")
+            self.invalidate(f"FOM versus energy is unavailable: {error}")
             return False
-        self._set_result(result)
+        self._set_result(None, "Fitting energy slices…")
+        self._fit_task.start(
+            lambda stop: fit_energy_slices(request, cancelled=stop.is_set),
+            self._set_result,
+            lambda error: self.invalidate(f"FOM versus energy is unavailable: {error}"),
+        )
         return True
+
+    def _settings_changed(self) -> None:
+        if self.fitting:
+            self.invalidate("Slice settings changed. Press Fit slices to update the result.")
 
     def invalidate(self, reason: str) -> None:
         """Forget a result that no longer matches the readback's matrix."""
+        self._fit_task.cancel()
         self._set_result(None, reason)
 
     def copy_table(self) -> str | None:

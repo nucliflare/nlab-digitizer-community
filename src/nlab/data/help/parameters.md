@@ -959,12 +959,55 @@ remain file-backed. Settings/source changes and new reconstructions clear the
 selection to prevent stale frame associations. Auto polarity is held at the
 reconstruction's resolved polarity while browsing a selected cluster.
 
+**Waveform view** below the trace controls how the current channel or selected
+cluster is displayed. Use **Single** to inspect the stored trace and edit
+the baseline and gate markers. The other views subtract each event's own
+baseline and apply the chosen polarity, preserving amplitude differences.
+
+- **Overlay** draws up to 200 consecutive events, initially 50. Orange marks
+  the first usable trace. The other traces are blue.
+- **Persistence** maps time to X and corrected pulse amplitude to Y. Colour
+  shows log(1 + sample count) in each bin. Long records share up to 2048
+  time bins. Each sample contributes once.
+- **Statistics** shows the arithmetic mean, median and shaded interval
+  between the 10th and 90th percentiles at each time. The band describes
+  the spread of individual pulses.
+
+**Events** starts at the current frame or match and stops at the last one.
+With a cluster active, only matching events contribute. Otherwise the view
+uses consecutive source frames independent of the PSD stride and limit.
+**All** in Persistence and Statistics includes the entire cluster (default
+after selection) or the entire channel. Large exact percentile calculations
+can require several passes. Return to **Single** to cancel. Clearing the
+cluster also returns to Single.
+
+**Align** sets the time reference for the three group views.
+
+- **Frame start** preserves the original sample positions.
+- **Peak** sets zero at the highest corrected sample inside the short gate.
+- **CFD (fraction)** uses the last rising crossing of the selected fraction
+  of that peak, up to and including the peak. The default is 50%.
+- **Trigger (level)** uses the first rising crossing of the specified positive
+  amplitude above baseline, in ADC counts after polarity correction.
+
+Both crossings use linear interpolation from the final baseline sample
+through the short gate. These are software timing estimates. They do not
+read hardware CFD corrections or trigger timestamps. For pile-up inspection,
+place the short gate over the first peak and end it before the second pulse.
+Compare against Frame start to check for alignment bias.
+
+The view shows only the common time interval, with linear interpolation for
+fractional shifts. Every trace contributing to the plot covers that interval.
+The status reports frames shorter than the long gate and unresolved alignment
+references. These frames are omitted from this view only. Alignment leaves
+PSD coordinates, gates, spectra and exported samples unchanged.
+
 **Show average waveform** overlays the entire selected cluster's arithmetic mean
-on the current waveform plot. Each waveform's chosen mean/median baseline is
+in **Single**. Each waveform's chosen mean/median baseline is
 removed before averaging and the reconstruction polarity is applied. For visual
 comparison, the mean is placed at the displayed individual pulse's baseline.
-There is no peak alignment or amplitude scaling: sample indices and amplitude
-differences are preserved, so timing jitter can broaden the average. For varying
+The Single overlay preserves sample indices and amplitude differences,
+so timing jitter can broaden the average. For varying
 record lengths only the shortest shared prefix is shown, with every selected
 event contributing to every sample. Calculation runs in the background with
 bounded memory. Click the button again to cancel/hide; browsing matching events

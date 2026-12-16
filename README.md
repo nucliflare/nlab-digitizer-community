@@ -90,6 +90,11 @@ When loading hardware settings, match the saved board addresses, ports and
 channel order. The application checks channel settings before starting writes.
 If a device fails during a write, check the earlier channels before retrying.
 
+For connected Modbus devices, **External** groups editable registers under
+**Settings** and live readings under **Telemetry**. Select **Plot** beside
+a reading to add it to the trend chart. The tables display °C, mV/°C and
+µA while recordings retain the original register unit strings.
+
 ## Start Scope and MCA
 
 ### View pulses with Scope
@@ -307,6 +312,72 @@ The reference MCA setup uses negative polarity, CR2-RC2 triggering with
    establish a transport loss. Repeat with list mode off to isolate MCA
    counting. If you vary the MCA frame length, check the peak position and
    shape as well as the count before using a shorter frame.
+
+## Reanalyze a coincidence measurement
+
+Open **Tools → Coincidence Offline Workbench**. Choose **Open session YAML**
+for a completed two-channel coincidence manifest with its channel files in
+the same directory. Alternatively, choose **Open two channel files** and
+select CH0 followed by CH1 from the same digitizer and acquisition. Keep the
+configuration YAML and acquisition metadata beside NDMA v2 recordings.
+Native list-mode HDF5 and ROOT are supported when they include the channel,
+timestamp units, marker, both energies and both zero-crossing fields.
+
+The workbench checks the channel order, available identities, completion
+metadata and initial START records. It rejects conflicting session IDs and
+known incomplete inputs. Review any warnings about unverified acquisition,
+producer schema or missing settings before interpreting the result.
+When there were several live settings changes, each offline calculation
+uses one set of settings across the entire recording.
+
+1. Review the initial result. Adjust the energy gates, event logic, time
+   window, CH1 delay, timing mode, zero-offset filter, Gaussian background
+   or random sidebands, then click **Recalculate**. CFD timing uses the
+   corrections saved with each event. No waveforms or board access are needed.
+2. Select **Energy matrix** to inspect the prompt, random or corrected
+   matrix and drag the projection gates. **Export matrix** writes HDF5 or
+   ROOT with the recorded settings, settings used for the displayed result,
+   projection gates and timing fit when available.
+3. Use **Restore recorded settings** and **Recalculate** to compare with
+   the original configuration. Cancellation leaves the input files intact.
+
+## Working with large captures and calibration data
+
+- **Live PSD** accumulates at the selected resolution. Larger matrices use
+  a peak-preserving preview during acquisition. Projections and ROI counts
+  use the full matrix. Stopping restores the full image. If the display
+  queue drops records, the live result is marked partial. Check the
+  recording separately in PSD readback, which reports incomplete files
+  and unverified completion.
+- **Waveform Analysis** opens raw Scope NDMA and converted Scope HDF5.
+  The reader checks frame geometry and the sample axis. It labels the
+  legacy converter's 8 ns axis and uses the raw 2 ns sample spacing.
+  Timestamp ticks remain 8 ns. Enable **Skip cluster index** before
+  reconstruction to save memory. The histogram and statistics are unchanged.
+  Rebuild with indexing enabled for waveform selection by cluster.
+  Use **Waveform view** below the trace to switch between **Single** (edit gates),
+  **Overlay** (50 consecutive events by default), **Persistence** (amplitude
+  versus time, logarithmic counts), and **Statistics** (mean, median and
+  P10–P90). Group views follow the active PSD selection or the current
+  channel. **All** includes the entire group in Persistence and Statistics.
+  **Align** keeps frame timing or sets time zero at the Short peak, an
+  interpolated constant fraction or a fixed trigger level. Alignment is
+  display-only and leaves PSD gates, original samples and exports intact.
+- **MCA Energy Calibration → File → Save draft** stores the selected
+  channel's spectra, processing settings, reference points, energy unit,
+  model and centroid width in JSON. **Open draft** restores editable inputs
+  on the same channel and recomputes fits. Review the fit and choose
+  **Analysis → Apply calibration** when ready.
+- **Dose Calibration Logger** records `mca_interval_status`, snapshot age,
+  accumulation ID and reference changes. Use `mca_interval_s` for fresh
+  count differences. A repeated snapshot is marked `stale` with blank
+  differences. A fresh snapshot can have a measured difference of zero.
+  Baselines, resets, missing data and discontinuities also leave differences
+  blank. Timing for older snapshots without a readout time is unverified.
+- Batch spectrum imports, PSD fits and report exports run in background
+  jobs. The **File** menu converters keep the acquisition controls available.
+  Starting another conversion brings the current job to the front.
+  Cancelling waits for file cleanup.
 
 ## Help and examples
 

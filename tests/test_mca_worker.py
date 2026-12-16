@@ -67,7 +67,9 @@ def test_hidden_dma_reads_counters_and_final_spectrum(monkeypatch, manual):
     from types import SimpleNamespace
 
     clock = [0.0]
-    monkeypatch.setattr("nlab.workers.mca_worker.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr("nlab.workers.mca_worker.time", SimpleNamespace(
+        monotonic=lambda: clock[0], monotonic_ns=lambda: int(clock[0] * 1_000_000_000),
+    ))
     mca = Mock()
     mca.acquire_spectrum.side_effect = [np.array([n]) for n in (1, 2, 3)]
     mca.statistics = Mock(**{"get_pulse_deadtime_ms.return_value": 0.0})
@@ -95,6 +97,8 @@ def test_hidden_dma_reads_counters_and_final_spectrum(monkeypatch, manual):
     assert completed.call_count == int(not manual)
     assert [int(r.histogram[0]) for r in full] == [1, 2, 3]
     assert len(stats) == 1 and not stats[0].histogram.size
+    assert [r.histogram_read_at_ns for r in full] == [0, 1_000_000_000, 1_200_000_000]
+    assert stats[0].histogram_read_at_ns is None
     assert mca.statistics.get_throughput_error.call_count == 4
     assert worker._finished
 

@@ -46,6 +46,16 @@ class PsdEventFileInfo:
     channel: int | None
     total_events: int
     board: int | None = None
+    complete: bool | None = None
+    trailing_bytes: int = 0
+
+    @property
+    def integrity(self) -> str:
+        if self.trailing_bytes:
+            return f"Partial capture ({self.trailing_bytes:,} trailing bytes ignored)"
+        if self.complete is None:
+            return "Completion unverified"
+        return "Capture complete" if self.complete else "Partial capture"
 
 
 def _channel_from_configuration(text: str) -> int | None:
@@ -88,6 +98,22 @@ def _check_root_schema(file: Any) -> None:
             require_decodable_schema(json.loads(str(file[key])))
 
 
+def _capture_complete(
+    metadata: Mapping[str, Any] | None, channel: int | None, records: int,
+    complete: bool | None = None,
+) -> bool | None:
+    """Preserve acquisition failures through NDMA to HDF5/ROOT conversion."""
+    if metadata is None:
+        return complete
+    if channel is not None and metadata.get("channel_index", channel) != channel:
+        raise ValueError("Capture channel conflicts with the acquisition metadata")
+    if metadata.get("records", records) != records:
+        return False
+    if "continuity_valid" not in metadata or complete is False:
+        return complete
+    return metadata["continuity_valid"] is True
+
+
 def inspect_psd_event_file(path: Path) -> PsdEventFileInfo:
     """Read only lightweight metadata needed to select the target PSD view."""
     suffix = path.suffix.lower()
@@ -112,11 +138,12 @@ def inspect_psd_event_file(path: Path) -> PsdEventFileInfo:
             header = read_file_header(stream)
         if header["frame_samples"]:
             raise ValueError("The selected NDMA file contains scope frames, not MCA events")
+        metadata = None
         if header["version"] == FILE_VERSION:
             unit_bytes = _EVENT_DTYPE.itemsize
             format_name = "NDMA legacy list-mode"
         elif header["version"] == IIO_LM_FILE_VERSION:
-            read_capture_sidecar(path)
+            metadata = read_capture_sidecar(path)
             unit_bytes = IIO_LM_FRAME_BYTES
             format_name = "NDMA IIO list-mode"
         else:
@@ -128,7 +155,14 @@ def inspect_psd_event_file(path: Path) -> PsdEventFileInfo:
             if header["version"] == IIO_LM_FILE_VERSION
             else complete_units
         )
-        return PsdEventFileInfo(path, format_name, header["channel"], total_events)
+        trailing = payload_bytes % unit_bytes
+        complete = _capture_complete(
+            metadata, header["channel"], total_events, False if trailing else None,
+        )
+        return PsdEventFileInfo(
+            path, format_name, header["channel"], total_events,
+            complete=complete, trailing_bytes=trailing,
+        )
 
     if suffix in {".h5", ".hdf5"}:
         with h5py.File(path, "r", swmr=True) as file:
@@ -147,7 +181,17 @@ def inspect_psd_event_file(path: Path) -> PsdEventFileInfo:
             channel = int(channel_value) if channel_value is not None else None
             if channel is None:
                 channel = _channel_from_configuration(_hdf5_configuration(file))
-        return PsdEventFileInfo(path, "HDF5 list-mode", channel, total_events)
+            complete = bool(file["capture_complete"][()]) if "capture_complete" in file else None
+            if committed != len(events) or file.attrs.get("total_events", committed) != committed:
+                complete = False
+            if "capture_metadata_json" in file.attrs:
+                complete = _capture_complete(
+                    json.loads(file.attrs["capture_metadata_json"]), channel,
+                    total_events, complete,
+                )
+        return PsdEventFileInfo(
+            path, "HDF5 list-mode", channel, total_events, complete=complete
+        )
 
     if suffix == ".root":
         import uproot
@@ -162,7 +206,11 @@ def inspect_psd_event_file(path: Path) -> PsdEventFileInfo:
             configuration = str(file["configuration_yaml"]) if "configuration_yaml" in file else ""
             channel = _channel_from_configuration(configuration)
             total_events = int(tree.num_entries)
-        return PsdEventFileInfo(path, "ROOT TTree", channel, total_events)
+            complete = _capture_complete(
+                json.loads(str(file["capture_metadata_json"]))
+                if "capture_metadata_json" in file else None, channel, total_events,
+            )
+        return PsdEventFileInfo(path, "ROOT TTree", channel, total_events, complete=complete)
 
     raise ValueError("Unsupported PSD event file; select .bin, .h5, .hdf5, or .root")
 
@@ -248,7 +296,20 @@ def _root_batch(arrays: Any, long_name: str, short_name: str) -> np.ndarray:
         isinstance(arrays, np.ndarray) and arrays.dtype.names is not None
     ):
         raise ValueError(f"Unexpected ROOT event batch type {type(arrays).__name__}")
-    batch = np.empty(len(arrays["timestamp"]), dtype=_CANONICAL_DTYPE)
+    extras = ("marker", "zc_offset", "zc_estimation")
+    keys = arrays.keys() if isinstance(arrays, Mapping) else arrays.dtype.names
+    dtype = _CANONICAL_DTYPE
+    if all(field in keys for field in extras):
+        # Preserve native widths so timing validation can reject incompatible branches.
+        dtype = np.dtype([
+            ("timestamp", arrays["timestamp"].dtype),
+            ("long_gate", arrays[long_name].dtype), ("short_gate", arrays[short_name].dtype),
+            *((k, arrays[k].dtype) for k in extras),
+        ])
+    batch = np.empty(len(arrays["timestamp"]), dtype=dtype)
+    for field in extras:
+        if field in keys and field in (dtype.names or ()):
+            batch[field] = arrays[field]
     batch["timestamp"] = arrays["timestamp"]
     batch["long_gate"] = arrays[long_name]
     batch["short_gate"] = arrays[short_name]
@@ -269,8 +330,12 @@ def _iter_root(path: Path) -> Iterator[np.ndarray]:
             long_name, short_name = "trapezoid_energy", "charge_energy"
         else:
             long_name, short_name = "energy", "short_energy"
+        columns = ["timestamp", long_name, short_name]
+        extra = ["marker", "zc_offset", "zc_estimation"]
+        if fields.issuperset(extra):
+            columns.extend(extra)
         for arrays in tree.iterate(
-            expressions=["timestamp", long_name, short_name],
+            expressions=columns,
             step_size=f"{max(1, _TARGET_BATCH_BYTES // (1024 * 1024))} MB",
             library="np",
             how=dict,

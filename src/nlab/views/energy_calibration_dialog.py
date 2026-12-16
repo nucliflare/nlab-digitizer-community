@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -9,7 +10,7 @@ from uuid import uuid4
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtCore import QIODevice, QSaveFile, QSettings, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -43,6 +44,7 @@ from nlab.analysis.energy_calibration import (
     fit_energy_calibration,
 )
 from nlab.views import theme
+from nlab.views.background_task import BackgroundTask, export_report
 from nlab.views.plot_viewbox import ModifierZoomViewBox
 from nlab.views.tooltips import wrap_widget_tooltips
 from nlab.views.window_flags import make_tool_window
@@ -91,6 +93,75 @@ class _Workspace:
     dirty: bool = False
     show_peak_fits: bool = False
     energy_unit: EnergyUnit = "keV"
+    half_width: float = 300.0
+
+
+def _write_draft(path: Path, payload: dict[str, object]) -> None:
+    encoded = json.dumps(payload, allow_nan=False, default=_array_values).encode("utf-8")
+    target = QSaveFile(str(path))
+    if (not target.open(QIODevice.OpenModeFlag.WriteOnly)
+            or target.write(encoded) != len(encoded) or not target.commit()):
+        raise OSError(target.errorString())
+
+
+def _array_values(value: object) -> object:
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    raise TypeError(f"Unsupported draft data: {type(value).__name__}")
+
+
+def _fingerprint(value: object) -> dict[str, FingerprintValue]:
+    if not isinstance(value, dict) or not all(
+        isinstance(v, (bool, int, float, str)) for v in value.values()
+    ):
+        raise ValueError("Invalid MCA settings fingerprint")
+    return dict(value)
+
+
+def _read_draft(path: Path, channel: int) -> _Workspace:
+    """Restore only inputs. Recompute derived fits and leave applied calibration alone."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data["format"] != "nlab-calibration-draft-v1" or data["channel"] != channel:
+        raise ValueError(f"Expected an energy calibration draft for channel {channel}")
+    model, unit, width = data["model"], data["unit"], float(data["half_width"])
+    if (model not in ("linear", "quadratic") or unit not in ("keV", "keVee")
+            or not 6 <= width <= 500):
+        raise ValueError("Invalid calibration model, energy unit or centroid width")
+    draft = _Workspace(model=model, energy_unit=unit, half_width=width, dirty=True)
+    by_id: dict[str, SpectrumSnapshot] = {}
+    for item in data["spectra"]:
+        counts = np.asarray(item.pop("counts"))
+        if (counts.ndim != 1 or not 0 < counts.size <= 16384 or counts.dtype.kind not in "iu"
+                or counts.min() < 0 or counts.max() > np.iinfo(np.uint32).max):
+            raise ValueError("Invalid draft spectrum counts")
+        snapshot = SpectrumSnapshot(counts=counts.astype(np.uint32), **item)
+        if (snapshot.channel != channel or not isinstance(snapshot.snapshot_id, str)
+                or not snapshot.snapshot_id or snapshot.snapshot_id in by_id
+                or not isinstance(snapshot.label, str)
+                or not isinstance(snapshot.elapsed_s, (int, float))
+                or not np.isfinite(snapshot.elapsed_s)):
+            raise ValueError("Invalid spectrum channel, source or time")
+        _fingerprint(snapshot.fingerprint)
+        snapshot.counts.setflags(write=False)
+        draft.snapshots.append(snapshot)
+        by_id[snapshot.snapshot_id] = snapshot
+    for point in data["points"]:
+        seed = float(point["seed_channel"])
+        energy = None if point["energy_kev"] is None else float(point["energy_kev"])
+        sid = point["snapshot_id"]
+        fingerprint = _fingerprint(point["fingerprint"])
+        if (not 0 <= seed <= 16383 or (energy is not None and not np.isfinite(energy))
+                or not isinstance(point["enabled"], bool) or not isinstance(point["locked"], bool)
+                or (sid is not None and (
+                    sid not in by_id or by_id[sid].fingerprint != fingerprint
+                ))):
+            raise ValueError("Invalid calibration point or source settings")
+        draft.points.append(_DraftPoint(
+            point_id=uuid4().hex, seed_channel=seed, channel=seed, energy_kev=energy,
+            label=str(point["label"]), source=str(point["source"]), fingerprint=fingerprint,
+            snapshot_id=sid, enabled=point["enabled"], locked=point["locked"],
+        ))
+    return draft
 
 
 class EnergyCalibrationDialog(QDialog):
@@ -106,6 +177,8 @@ class EnergyCalibrationDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         make_tool_window(self)
+        self._report_task = BackgroundTask(self)
+        self._draft_task = BackgroundTask(self)
         self.setWindowTitle("MCA Energy Calibration")
         self.resize(1320, 680)
         self.setMinimumSize(1050, 600)
@@ -151,6 +224,9 @@ class EnergyCalibrationDialog(QDialog):
         source_row.addWidget(self.channel_combo)
         self.replace_action = self.menu_bar.command(self.file_menu, "Replace with current spectrum")
         self.overlay_action = self.menu_bar.command(self.file_menu, "Add current as overlay")
+        self.file_menu.addSeparator()
+        self.open_draft_action = self.menu_bar.command(self.file_menu, "Open draft…")
+        self.save_draft_action = self.menu_bar.command(self.file_menu, "Save draft…")
         self.file_menu.addSeparator()
         source_row.addStretch(1)
         root.addLayout(source_row)
@@ -326,6 +402,8 @@ class EnergyCalibrationDialog(QDialog):
         self.apply_action.triggered.connect(self._apply)
         self.clear_calibration_action.triggered.connect(self._clear_applied)
         self.report_action.triggered.connect(self._download_report)
+        self.save_draft_action.triggered.connect(self._save_draft)
+        self.open_draft_action.triggered.connect(self._open_draft)
         self.close_action.triggered.connect(self.reject)
         self.compton_action.triggered.connect(self._request_compton_fit)
         self.plot.scene().sigMouseClicked.connect(self._plot_clicked)
@@ -371,6 +449,7 @@ class EnergyCalibrationDialog(QDialog):
         enabled = workspace is not None
         for action in (
             self.replace_action, self.overlay_action, self.add_action, self.compton_action,
+            self.save_draft_action, self.open_draft_action,
         ):
             action.setEnabled(enabled)
         if workspace is None:
@@ -379,6 +458,8 @@ class EnergyCalibrationDialog(QDialog):
             self.table.setRowCount(0)
             self.snapshot_status.setText("No MCA channel is available.")
             return
+        with QSignalBlocker(self.centroid_half_width):
+            self.centroid_half_width.setValue(workspace.half_width)
         model_index = self.model_combo.findData(workspace.model)
         self.model_combo.blockSignals(True)
         self.model_combo.setCurrentIndex(model_index)
@@ -689,6 +770,7 @@ class EnergyCalibrationDialog(QDialog):
     def _centroid_width_changed(self) -> None:
         workspace = self._workspace()
         if workspace is not None:
+            workspace.half_width = self.centroid_half_width.value()
             workspace.dirty = True
             workspace.show_peak_fits = False
         self._refit()
@@ -936,6 +1018,71 @@ class EnergyCalibrationDialog(QDialog):
             f"{getattr(controller, 'channel_label', f'CH{controller.channel}')}."
         )
 
+    def _save_draft(self) -> None:
+        workspace = self._workspace()
+        if workspace is None or self._draft_task.busy:
+            return
+        name, _ = QFileDialog.getSaveFileName(
+            self, "Save calibration draft", f"calibration_ch{self._channel()}.json",
+            "Calibration draft (*.json)",
+        )
+        if not name:
+            return
+        path = Path(name)
+        if not path.suffix:
+            path = path.with_suffix(".json")
+        # Capture editable fields now. The snapshot arrays are immutable.
+        payload: dict[str, object] = {
+            "format": "nlab-calibration-draft-v1", "channel": self._channel(),
+            "unit": workspace.energy_unit, "model": workspace.model,
+            "half_width": workspace.half_width,
+            "spectra": [vars(snapshot).copy() for snapshot in workspace.snapshots],
+            "points": [
+                dict(seed_channel=p.seed_channel, energy_kev=p.energy_kev, label=p.label,
+                     source=p.source, snapshot_id=p.snapshot_id, fingerprint=dict(p.fingerprint),
+                     enabled=p.enabled, locked=p.locked)
+                for p in workspace.points
+            ],
+        }
+        self._draft_task.start(
+            lambda _stop: _write_draft(path, payload),
+            lambda _: self.snapshot_status.setText(f"Saved editable draft to {path}"),
+            self._draft_error,
+        )
+
+    def _draft_error(self, message: str) -> None:
+        self.snapshot_status.setText(f"Calibration draft failed: {message}")
+
+    def _open_draft(self) -> None:
+        channel = self._channel()
+        if channel is None or self._draft_task.busy:
+            return
+        name, _ = QFileDialog.getOpenFileName(
+            self, "Open calibration draft", "", "Calibration draft (*.json)",
+        )
+        if not name:
+            return
+
+        def loaded(draft: _Workspace) -> None:
+            if channel != self._channel():
+                self._draft_error("Selected channel changed during loading.")
+                return
+            if self._workspaces[channel].dirty and QMessageBox.question(
+                self, "Replace Calibration Edits?", "Replace unapplied edits with this draft?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            self._workspaces[channel] = draft
+            self._show_channel()
+            self.snapshot_status.setText(
+                f"Opened {Path(name).name}. Review the fit before applying."
+            )
+
+        self._draft_task.start(
+            lambda _stop: _read_draft(Path(name), channel), loaded, self._draft_error,
+        )
+
     def _download_report(self) -> None:
         # Deferred: matplotlib + reportlab cost ~0.45 s at application start.
         from nlab.analysis.mca_report import (
@@ -991,17 +1138,10 @@ class EnergyCalibrationDialog(QDialog):
             points=report_points,
             centroid_half_width=self.centroid_half_width.value(),
         )
-        try:
-            bundle = export_energy_calibration_report(request, Path(selected))
-        except (OSError, ValueError) as exc:
-            QMessageBox.critical(self, "Energy Calibration Report Failed", str(exc))
-            return
-        QSettings().setValue(settings_keys.ANALYSIS_ENERGY_CALIBRATION_REPORT_FOLDER, selected)
-        self.snapshot_status.setText(f"Energy calibration report saved to {bundle.directory}.")
-        QMessageBox.information(
-            self,
-            "Energy Calibration Report Saved",
-            f"Report and data files were saved to:\n{bundle.directory}",
+        export_report(
+            self._report_task, self.snapshot_status,
+            settings_keys.ANALYSIS_ENERGY_CALIBRATION_REPORT_FOLDER, selected,
+            lambda: export_energy_calibration_report(request, Path(selected)).directory,
         )
 
     def add_calibration_points(self, transfer: CalibrationPointTransfer) -> None:

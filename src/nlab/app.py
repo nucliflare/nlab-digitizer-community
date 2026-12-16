@@ -5,7 +5,7 @@ import threading
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QIcon, QMouseEvent, QScreen, QShowEvent
@@ -44,6 +44,7 @@ from nlab.views.general_settings_dialog import (
 )
 from nlab.views.license_dialog import LicenseDialog
 from nlab.views.numeric_controls import install_numeric_input_policy
+from nlab.views.offline_coincidence_dialog import OfflineCoincidenceDialog
 from nlab.views.plot_viewbox import is_histogram_log_shortcut
 from nlab.views.timing_validation_dialog import TimingValidationDialog
 from nlab.views.tooltips import install_tooltip_wrapping
@@ -100,10 +101,16 @@ class _EnergyCalibrationIndicator(QLabel):
         super().mouseDoubleClickEvent(event)
 
 
+if TYPE_CHECKING:
+    from nlab.views.root_conversion_dialog import BinaryConversionDialog
+
+
 class MainAppWindow(QMainWindow):
     """Top-level application window. Owns the UI and its controller."""
 
     _modbus_refresh_finished = Signal(object, object)
+    _conversion: BinaryConversionDialog | None = None
+    _close_after_conversion = False
 
     def __init__(
         self,
@@ -128,6 +135,7 @@ class MainAppWindow(QMainWindow):
         self._modbus_refresh_running = False
         self._screen_change_connected = False
         self._timing_validation_dialog: TimingValidationDialog | None = None
+        self._offline_coincidence_dialog: OfflineCoincidenceDialog | None = None
         self._base_window_title = (
             "Nuclear Lab Digitizer — Offline"
             if self._offline
@@ -168,7 +176,14 @@ class MainAppWindow(QMainWindow):
         self._apply_view_state()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if conversion := getattr(self, "_conversion", None):
+            self._close_after_conversion = True
+            event.ignore()
+            conversion.reject()
+            return
         self._closing = True
+        if dialog := getattr(self, "_offline_coincidence_dialog", None):
+            dialog.cancel()
         help_controller = getattr(self, "_help_controller", None)
         if help_controller is not None:
             help_controller.dispose()
@@ -231,6 +246,7 @@ class MainAppWindow(QMainWindow):
         self.ui.actionReplaySession.triggered.connect(self._on_replay_session)
         self.ui.actionExitReplay.triggered.connect(self._on_exit_replay)
         self.ui.actionOpenPsdEvents.triggered.connect(self._on_open_psd_events)
+        self.ui.actionOfflineCoincidence.triggered.connect(self._on_offline_coincidence)
         self.ui.actionOpenWaveformFile.triggered.connect(self._on_open_waveform_file)
         self.ui.actionOpenScopeSums.triggered.connect(self._on_open_scope_sums)
         self.ui.actionEnergyCalibration.triggered.connect(self._on_energy_calibration)
@@ -939,6 +955,13 @@ class MainAppWindow(QMainWindow):
     def _on_open_waveform_file(self) -> None:
         self._controller.show_waveform_analysis()
 
+    def _on_offline_coincidence(self) -> None:
+        if self._offline_coincidence_dialog is None:
+            self._offline_coincidence_dialog = OfflineCoincidenceDialog(self)
+        self._offline_coincidence_dialog.show()
+        self._offline_coincidence_dialog.raise_()
+        self._offline_coincidence_dialog.activateWindow()
+
     def _on_validate_timing(self) -> None:
         # A modeless tool window like the other analysis tools (a modal one
         # with a minimize button would leave the main window locked). One
@@ -974,7 +997,37 @@ class MainAppWindow(QMainWindow):
         if checked and not self.ui.actionShowSystemLog.isChecked():
             self.ui.actionShowSystemLog.setChecked(True)
 
+    def _show_conversion(self, dialog: BinaryConversionDialog) -> None:
+        self._conversion = dialog
+
+        def finished() -> None:
+            self._conversion = None
+            dialog.deleteLater()
+            if getattr(self, "_close_after_conversion", False):
+                QTimer.singleShot(0, self.close)
+                return
+            if dialog.error:
+                icon = QMessageBox.Icon.Critical
+                title = "Conversion Failed"
+                message = f"{dialog.error}\n\nSee System Log for the full traceback."
+            elif (result := dialog.conversion_result) is not None:
+                icon = QMessageBox.Icon.Information
+                title = "Conversion Complete"
+                message = f"Converted {result.count:,} {result.kind} to {result.destination}"
+            else:
+                return
+            notice = QMessageBox(icon, title, message, parent=self)
+            notice.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            notice.setModal(False)
+            notice.show()
+
+        dialog.finished.connect(finished)
+        dialog.show()
+
     def _on_convert_to_hdf5(self) -> None:
+        if active := getattr(self, "_conversion", None):
+            active.raise_()
+            return
         from nlab.views.root_conversion_dialog import BinaryConversionDialog
 
         src, _ = QFileDialog.getOpenFileName(
@@ -999,17 +1052,12 @@ class MainAppWindow(QMainWindow):
         if not destination.suffix:
             destination = destination.with_suffix(".h5")
         dialog = BinaryConversionDialog(Path(src), destination, self, hdf5=True)
-        dialog.exec()
-        if dialog.error:
-            QMessageBox.critical(self, "HDF5 Conversion Failed", dialog.error)
-        elif (result := dialog.conversion_result) is not None:
-            QMessageBox.information(
-                self, "Conversion Complete",
-                f"Converted {result.count:,} {result.kind} to:\n{result.destination}",
-            )
-        dialog.deleteLater()
+        MainAppWindow._show_conversion(self, dialog)
 
     def _on_convert_to_root(self) -> None:
+        if active := getattr(self, "_conversion", None):
+            active.raise_()
+            return
         logging.getLogger(__name__).info("ROOT conversion requested from File menu")
         try:
             from nlab.views.root_conversion_dialog import RootConversionDialog
@@ -1047,18 +1095,7 @@ class MainAppWindow(QMainWindow):
                 self, "ROOT Conversion Failed", f"{type(exc).__name__}: {exc}",
             )
             return
-        dialog.exec()
-        if dialog.error:
-            QMessageBox.critical(
-                self, "Conversion Failed",
-                f"{dialog.error}\n\nSee System Log for the full traceback.",
-            )
-        elif (result := dialog.conversion_result) is not None:
-            QMessageBox.information(
-                self, "Conversion Complete",
-                f"Converted {result.count:,} {result.kind} to:\n{result.destination}",
-            )
-        dialog.deleteLater()
+        MainAppWindow._show_conversion(self, dialog)
 
     def _on_save_settings(self) -> None:
         path, _ = QFileDialog.getSaveFileName(

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from nlab.analysis.psd_fom import PsdFitSettings, PsdFomFit, fit_psd_projection
 from nlab.views import theme
+from nlab.views.background_task import BackgroundTask
 from nlab.views.tooltips import wrap_widget_tooltips
 
 
@@ -33,6 +34,7 @@ class PsdFomWidget(QGroupBox):
 
     def __init__(self, ratio_plot: pg.PlotItem, parent: QWidget | None = None) -> None:
         super().__init__("PSD figure of merit", parent)
+        self._fit_task = BackgroundTask(self)
         self._ratio_plot = ratio_plot
         self._ratio = np.empty(0, dtype=np.float64)
         self._counts = np.empty(0, dtype=np.float64)
@@ -191,7 +193,7 @@ class PsdFomWidget(QGroupBox):
         self.mode_combo.currentIndexChanged.connect(self._mode_changed)
         self.continuous_checkbox.toggled.connect(self._continuous_changed)
         self.guides_checkbox.toggled.connect(self.set_guides_visible)
-        self.fit_button.clicked.connect(self.fit_current_projection)
+        self.fit_button.clicked.connect(self._queue_fit)
         self.copy_button.clicked.connect(self.copy_results_table)
         self.fit_region.sigRegionChangeFinished.connect(self.clear_fit)
         for region in self.peak_regions:
@@ -213,6 +215,8 @@ class PsdFomWidget(QGroupBox):
         self._counts = count_values.copy()
         if changed:
             self._fit_dirty = True
+            if self._fit_task.busy and not self.continuous_checkbox.isChecked():
+                self.clear_fit()
             if self.last_fit is not None:
                 if self.continuous_checkbox.isChecked():
                     # Keep the previous numbers visible between live updates,
@@ -273,6 +277,7 @@ class PsdFomWidget(QGroupBox):
 
     def clear_fit(self) -> None:
         """Remove a previous fit result and its curves."""
+        self._fit_task.cancel()
         self.last_fit = None
         self._fit_dirty = True
         self._fit_curve.setData([], [])
@@ -306,25 +311,55 @@ class PsdFomWidget(QGroupBox):
             use_background=self.background_checkbox.isChecked(),
         )
 
-    def fit_current_projection(self, *, _continuous: bool = False) -> PsdFomFit | None:
-        """Fit the current projection snapshot and update the result panel."""
+    def fit_current_projection(self) -> PsdFomFit | None:
+        """Fit synchronously for callers that immediately consume the returned result."""
+        self._fit_task.cancel()
         self._fit_dirty = False
         try:
-            budget = 400 if _continuous else 10_000
             fit = fit_psd_projection(
-                self._ratio, self._counts, self.fit_settings(), max_nfev=budget,
+                self._ratio, self._counts, self.fit_settings(), max_nfev=10_000,
             )
         except (RuntimeError, TypeError, ValueError) as error:
-            self.clear_fit()
-            self._fit_dirty = False
-            error_color = theme.status_color(error=True)
-            self.status_label.setStyleSheet(f"color: {error_color}; font-weight: bold;")
-            self.status_label.setText(f"Fit unavailable: {error}")
+            self._fit_failed(str(error))
             return None
+        return self._publish_fit(fit, continuous=False)
 
+    def _fit_failed(self, error: str) -> None:
+        self.clear_fit()
+        self._fit_dirty = False
+        error_color = theme.status_color(error=True)
+        self.status_label.setStyleSheet(f"color: {error_color}; font-weight: bold;")
+        self.status_label.setText(f"Fit unavailable: {error}")
+
+    def _queue_fit(self, *, continuous: bool = False) -> None:
+        if continuous and self._fit_task.busy:
+            return
+        self._fit_dirty = False
+        ratio, counts = self._ratio, self._counts
+        settings = self.fit_settings()
+        budget = 400 if continuous else 10_000
+
+        def current() -> bool:
+            return not self._fit_dirty and settings == self.fit_settings()
+
+        def apply(fit: PsdFomFit) -> None:
+            if current():
+                self._publish_fit(fit, continuous=continuous)
+
+        def failed(message: str) -> None:
+            if current():
+                self._fit_failed(message)
+
+        self.status_label.setText("Updating fit...")
+        self._fit_task.start(
+            lambda _: fit_psd_projection(ratio, counts, settings, max_nfev=budget),
+            apply, failed,
+        )
+
+    def _publish_fit(self, fit: PsdFomFit, *, continuous: bool) -> PsdFomFit:
         self.last_fit = fit
         self._show_fit_curves(fit)
-        if not _continuous or not fit.poor_convergence:
+        if not continuous or not fit.poor_convergence:
             for line, centroid in zip(self.centroid_lines, fit.centroids, strict=True):
                 line.setPos(centroid)
         self.first_label.setText(_peak_text(fit.centroids[0], fit.fwhms[0]))
@@ -367,15 +402,15 @@ class PsdFomWidget(QGroupBox):
             self._continuous_timer.start()
         else:
             self._continuous_timer.stop()
+            self._fit_task.cancel()
             if self.last_fit is None:
                 self.clear_fit()
 
     def _fit_latest_projection(self) -> None:
-        # A single GUI timer coalesces arrivals without queuing fit jobs. Fits
-        # use a smaller iteration budget; no worker owns widgets or survives
-        # their destruction. Manual Fit retains the full evaluation budget.
+        # Only one automatic job at a time. A newer projection stays dirty
+        # until the next timer tick, so no queue of obsolete fits can form.
         if self._fit_dirty and self.continuous_checkbox.isChecked() and self.fit_button.isEnabled():
-            self.fit_current_projection(_continuous=True)
+            self._queue_fit(continuous=True)
 
     def _show_fit_curves(self, fit: PsdFomFit) -> None:
         x = fit.x

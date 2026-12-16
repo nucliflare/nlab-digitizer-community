@@ -28,6 +28,7 @@ class MCAReadback:
     energy_overrange: int = 0
     energy_estimation_error: int = 0
     throughput_error: int = 0
+    histogram_read_at_ns: int | None = None
 
 
 class MCAWorker(BaseWorker):
@@ -200,11 +201,13 @@ class MCAWorker(BaseWorker):
             if full:
                 self._last_histogram_at = now
             histogram = self._acquire_histogram() if full else np.empty(0, dtype=np.uint32)
+            histogram_read_at_ns = time.monotonic_ns() if full else None
             debug1, debug2 = self._acquire_waveforms()
             stats = self._mca.statistics
 
             rb = MCAReadback(
                 histogram=histogram,
+                histogram_read_at_ns=histogram_read_at_ns,
                 debug1=debug1,
                 debug2=debug2,
                 count_rate=self._stat(stats.get_count_rate),
@@ -220,6 +223,7 @@ class MCAWorker(BaseWorker):
             measurement_in_progress = self._mca.get_measurement_in_progress()
             if not full and self._seen_running and not measurement_in_progress:
                 rb.histogram = self._acquire_histogram()
+                rb.histogram_read_at_ns = time.monotonic_ns()
                 full = True
         except Exception as exc:
             if is_fatal_transport_error(exc):

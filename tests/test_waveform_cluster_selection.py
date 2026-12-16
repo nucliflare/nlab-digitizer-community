@@ -397,3 +397,47 @@ def test_cluster_average_cancel_error_and_variable_length_prefix(
     worker.run()
     np.testing.assert_allclose(results[0].samples, 100 - _pulse())
     assert Reader.closed and results[0].count == 2
+
+
+def test_converted_scope_supports_random_access_and_strided_batches(tmp_path: Path) -> None:
+    import h5py
+
+    from nlab.analysis.waveform_file import MappedWaveformFile, inspect_waveform_file
+    from nlab.utils.dma_converter import convert_scope
+
+    src, dst = tmp_path / "source.bin", tmp_path / "waveform.h5"
+    samples = np.stack([_pulse() - i for i in range(7)])
+    _capture(src, samples)
+    convert_scope(src, dst)
+    index = build_waveform_file_index(dst)
+    assert index.sample_period_ns == 2 and index.frame_count == 7
+    assert inspect_waveform_file(dst).channel == index.channel == 0
+    reader = MappedWaveformFile(index)
+    try:
+        assert reader.frame(5).timestamp == 2**63 + 5
+        np.testing.assert_array_equal(reader.frame(5).samples, samples[5])
+        np.testing.assert_array_equal(reader.batch(1, 3, sample_count=6, stride=2).samples,
+                                      samples[1:6:2, :6])
+        assert not reader.batch(0, 2, sample_count=11).complete.any()
+    finally:
+        reader.close()
+    with h5py.File(dst, "r+") as data:
+        data["time_ns"][3] += 1
+    with pytest.raises(ValueError, match="time axis"):
+        build_waveform_file_index(dst)
+    with h5py.File(dst, "r+") as data:
+        data["time_ns"][3] -= 1
+        data.attrs["total_frames"] = 8
+    with pytest.raises(ValueError, match="geometry"):
+        build_waveform_file_index(dst)
+    with h5py.File(dst, "r+") as data:
+        data.attrs["total_frames"] = 7
+        data["time_ns"][:] = np.arange(10) * 8
+    with pytest.raises(ValueError, match="time axis"):
+        build_waveform_file_index(dst)
+    with h5py.File(dst, "r+") as data:
+        del data.attrs["source_sha256"]  # Original converter before 7a2018c
+    legacy = build_waveform_file_index(dst)
+    assert legacy.sample_period_ns == 2 and "legacy 8 ns" in legacy.format_name
+    with h5py.File(dst, "r") as data:
+        assert data["time_ns"][1] == 8

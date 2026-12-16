@@ -7,7 +7,8 @@ from nlab_modbus.core.register_specs import RegisterType
 from nlab_modbus.devices.geiger import GeigerDevice
 from nlab_modbus.devices.sipm import SiPMDevice
 from nlab_modbus.maps.sipm_map import SIPM_REGISTER_MAP
-from PySide6.QtWidgets import QScrollArea
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QCheckBox, QScrollArea
 from pytestqt.qtbot import QtBot
 
 from nlab.controllers.external_device_controller import ExternalDeviceController
@@ -41,7 +42,10 @@ def test_external_tables_fit_default_view_without_horizontal_scrolling(
 
     assert controller.ui.settingsTable.font().pointSizeF() < controller.font().pointSizeF()
     assert controller.ui.settingsTable.width() == controller.ui.telemetryTable.width()
+    assert controller.ui.settingsTable.columnWidth(0) == controller.ui.telemetryTable.columnWidth(0)
     for table in (controller.ui.settingsTable, controller.ui.telemetryTable):
+        assert not table.showGrid() and table.alternatingRowColors()
+        assert table.verticalScrollBar().maximum() == 0
         last_column = table.columnCount() - 1
         last_column_right = (
             table.columnViewportPosition(last_column) + table.columnWidth(last_column)
@@ -122,6 +126,30 @@ def _board_device(
 def _rows(controller: ExternalDeviceController, table: str) -> set[str]:
     prefix = f"{table}:"
     return {key[len(prefix):] for key in controller._row_by_name if key.startswith(prefix)}
+
+
+def test_centered_external_checkboxes_keep_their_actions_and_column_widths(qtbot: QtBot) -> None:
+    device, board = _board_device(SiPMDevice)
+    view = ExternalDeviceController(device, auto_start=False)
+    qtbot.addWidget(view)
+    view.show()
+    qtbot.waitExposed(view)
+    settings, telemetry = view.ui.settingsTable, view.ui.telemetryTable
+    enable = settings.cellWidget(view._row_by_name["settings:led_drv_enable"], 1)
+    row = view._row_by_name["telemetry:sipm_current_ua"]
+    plot = telemetry.cellWidget(row, 3)
+    assert isinstance(enable, QCheckBox) and isinstance(plot, QCheckBox)
+    widths = [telemetry.columnWidth(i) for i in range(telemetry.columnCount())]
+    qtbot.mouseClick(plot, Qt.MouseButton.LeftButton, pos=plot.rect().center())
+    view._display_readback(0.5, {"sipm_current_ua": -12345})
+    assert "sipm_current_ua" in view._plot_curves and not board.writes
+    assert [telemetry.columnWidth(i) for i in range(telemetry.columnCount())] == widths
+    unit = telemetry.item(row, 2).text()
+    assert unit == "uA"
+    assert telemetry.itemDelegateForColumn(2).displayText(unit, view.locale()) == "µA"
+    target = int(not enable.isChecked())
+    qtbot.mouseClick(enable, Qt.MouseButton.LeftButton, pos=enable.rect().center())
+    assert board.writes == [(device.REGISTER_MAP["led_drv_enable"].address, target)]
 
 
 def test_reset_command_and_identity_words_are_not_listed(qtbot: QtBot) -> None:

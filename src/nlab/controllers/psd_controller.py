@@ -24,6 +24,23 @@ from nlab.views.responsive_layout import configure_psd_layout
 log = logging.getLogger(__name__)
 
 _DISPLAY_INTERVAL_MS = 100
+_LARGE_RENDER_INTERVAL_MS = 200
+_PREVIEW_LIMIT = 1024 * 512
+
+
+def _preview_peaks(matrix: np.ndarray) -> np.ndarray:
+    """Reduce only the live image. Preserve peaks and exact full-domain bin edges."""
+    # Adjacent comparisons avoid a large float image and keep singletons
+    # transparent even if several of them share a displayed pixel.
+    for axis, limit in ((0, 1024), (1, 256)):
+        while matrix.shape[axis] > limit and matrix.shape[axis] % 2 == 0:
+            if axis == 0:
+                matrix = np.maximum(matrix[::2], matrix[1::2])
+            else:
+                matrix = np.maximum(matrix[:, ::2], matrix[:, 1::2])
+    return matrix
+
+
 _MATRIX_COLUMN_LEFT_AXIS_WIDTH = 84
 
 
@@ -69,6 +86,9 @@ class PSDController(QWidget):
         if event_hub is not None:
             event_hub.register(self, self.eventFilter, events=(QEvent.Type.KeyPress,))
 
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.timeout.connect(self._paint_pending_live)
         self._timer = QTimer(self)
         self._timer.setInterval(_DISPLAY_INTERVAL_MS)
         self._timer.timeout.connect(self.process_pending_events)
@@ -217,13 +237,26 @@ class PSDController(QWidget):
     def finish_capture(self) -> None:
         """Consume the DMA tail and mark the current matrix complete."""
         self.process_pending_events()
-        self._capturing = False
-        if self._accumulator.statistics.received and not self._capture_failed:
-            self._capture_note = "Capture complete."
+        self._finish_preview()
+        if (self._accumulator.statistics.received or self._last_dropped_records) and (
+            not self._capture_failed
+        ):
+            self._capture_note = (
+                "Partial PSD (display drops). Check the raw capture separately."
+                if self._last_dropped_records else "Capture complete."
+            )
         self._update_status()
 
-    def set_capture_error(self, message: str) -> None:
+    def _finish_preview(self) -> None:
+        large = self._large_live_matrix()
         self._capturing = False
+        if large:
+            self._preview_timer.stop()
+            self._live_render_pending = True
+            self._paint_pending_live()
+
+    def set_capture_error(self, message: str) -> None:
+        self._finish_preview()
         self._capture_failed = True
         self._capture_note = f"DMA error: {message}"
         self._update_status()
@@ -284,14 +317,23 @@ class PSDController(QWidget):
             self._accumulator.add_events(events)
         except (TypeError, ValueError):
             log.exception("PSD ch%d: failed to analyze a DMA event batch", self._channel)
-            self._capture_note = "PSD analysis error; raw DMA recording continues."
-        if self.isVisible():
+            self._capture_failed = True
+            self._capture_note = "Partial PSD (analysis error). Raw DMA recording continues."
+        self._live_render_pending = True
+        if self.isVisible() and self._large_live_matrix():
+            if not self._preview_timer.isActive():
+                self._preview_timer.start(_LARGE_RENDER_INTERVAL_MS)
+        elif self.isVisible():
             self._render()
-        else:
-            # Accumulation never pauses; image/projection rendering waits
-            # until the view is shown (see showEvent).
-            self._live_render_pending = True
-            self._update_status()
+            return
+        self._update_status()
+
+    def _large_live_matrix(self) -> bool:
+        return self._capturing and self._accumulator.matrix.size > _PREVIEW_LIMIT
+
+    def _paint_pending_live(self) -> None:
+        if self._live_render_pending and self.isVisible():
+            self._render()
 
     def _on_analysis_settings_changed(self) -> None:
         ratio_range = (self.ui.spinRatioMin.value(), self.ui.spinRatioMax.value())
@@ -450,13 +492,16 @@ class PSDController(QWidget):
         self.ui.spinCut.setValue(value)
 
     def _render(self) -> None:
+        self._preview_timer.stop()
+        self._live_render_pending = False
         self._render_image()
         self._render_projections()
         self._update_status()
 
     def _render_image(self) -> None:
         """Change density colors without rebinning or touching projections/fits."""
-        matrix = self._accumulator.matrix.T
+        counts = self._accumulator.matrix
+        matrix = (_preview_peaks(counts) if self._large_live_matrix() else counts).T
         displayed = transparent_sparse_bins(matrix, matrix)
         if self.ui.comboMatrixScale.currentData() == "log":
             np.log1p(displayed, out=displayed)
@@ -483,7 +528,11 @@ class PSDController(QWidget):
 
     def _update_status(self) -> None:
         stats = self._accumulator.statistics
-        state = "Recording" if self._capturing else self._capture_note
+        state = self._capture_note
+        if self._capturing and not self._capture_failed:
+            state = "Recording (peak preview)" if self._large_live_matrix() else "Recording"
+            if self._last_dropped_records:
+                state += " • Partial PSD"
         self.status.setText(
             f"{state}  Accepted: {stats.accepted:,}/{stats.received:,}; "
             f"zero energy: {stats.zero_total:,}; outside view: {stats.outside_range:,}; "
@@ -606,6 +655,7 @@ class PSDController(QWidget):
         self._render()
 
     def stop_processing(self) -> None:
+        self._preview_timer.stop()
         self._timer.stop()
         event_hub = application_event_hub()
         if event_hub is not None:

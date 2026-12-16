@@ -384,12 +384,9 @@ class WaveformPsdAccumulator:
             stored_long=_readonly(np.asarray(self._stored_long)),
             calculated_short=_readonly(np.asarray(self._calculated_short)),
             stored_short=_readonly(np.asarray(self._stored_short)),
-            event_frames=_readonly(np.concatenate(self._event_frames))
-            if self._event_frames else _readonly(np.empty(0, dtype=np.int64)),
-            event_energy=_readonly(np.concatenate(self._event_energy))
-            if self._event_energy else _readonly(np.empty(0)),
-            event_ratio=_readonly(np.concatenate(self._event_ratio))
-            if self._event_ratio else _readonly(np.empty(0)),
+            event_frames=_join_events(self._event_frames, integer=True),
+            event_energy=_join_events(self._event_energy),
+            event_ratio=_join_events(self._event_ratio),
         )
 
     def _flush(self) -> None:
@@ -410,6 +407,13 @@ def _validate_range(value: tuple[float, float], name: str) -> None:
     low, high = value
     if not np.isfinite(low) or not np.isfinite(high) or low >= high:
         raise ValueError(f"{name} range must contain increasing finite values")
+
+
+def _join_events(blocks: list[np.ndarray], *, integer: bool = False) -> np.ndarray:
+    """Concatenation already owns the output. Avoid another full copy at completion."""
+    result = np.concatenate(blocks) if blocks else np.empty(0, np.int64 if integer else np.float64)
+    result.setflags(write=False)
+    return result
 
 
 def _readonly(values: np.ndarray) -> np.ndarray:

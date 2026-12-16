@@ -199,6 +199,7 @@
     <addaction name="actionMcaPeakAnalysis"/>
     <addaction name="separator"/>
     <addaction name="actionOpenPsdEvents"/>
+    <addaction name="actionOfflineCoincidence"/>
     <addaction name="actionOpenWaveformFile"/>
     <addaction name="actionOpenScopeSums"/>
    </widget>
@@ -306,6 +307,9 @@
   </action>
   <action name="actionLoadSettings">
    <property name="text"><string>Load Settings...</string></property>
+  </action>
+  <action name="actionOfflineCoincidence">
+   <property name="text"><string>Coincidence Offline Workbench...</string></property>
   </action>
   <action name="actionOpenPsdEvents">
    <property name="text"><string>PSD Event Readback...</string></property>

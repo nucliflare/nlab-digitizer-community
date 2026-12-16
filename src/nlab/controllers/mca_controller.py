@@ -301,6 +301,7 @@ class MCAController(QWidget):
         self._energy_calibration: EnergyCalibration | None = None
         self._pending_readback: MCAReadback | None = None
         self._latest_readback: MCAReadback | None = None
+        self._dose_epoch_ns = 0
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
         self._render_timer.timeout.connect(self._render_pending_readback)
@@ -1487,6 +1488,10 @@ class MCAController(QWidget):
         readback = self._latest_readback
         if readback is None or len(readback.histogram) == 0:
             return None
+        read_at = getattr(readback, "histogram_read_at_ns", None)
+        epoch = getattr(self, "_dose_epoch_ns", 0)
+        if read_at is not None and read_at < epoch:
+            return None
         histogram = np.asarray(readback.histogram, dtype=np.uint64).copy()
         roi = self._roi_bounds(len(histogram)) if self._roi.isVisible() else None
         return McaDoseCalibrationSnapshot(
@@ -1494,6 +1499,8 @@ class MCAController(QWidget):
             count_rate_raw=int(readback.count_rate),
             pulse_deadtime_ms=float(readback.pulse_deadtime_ms),
             acquisition_elapsed_s=float(readback.elapsed_time) / 10.0,
+            read_at_ns=read_at,
+            epoch=epoch,
             roi=roi,
         )
 
@@ -1790,6 +1797,7 @@ class MCAController(QWidget):
                 log.warning("MCA state after rejected edit is unknown", exc_info=True)
             raise
         if restarted:
+            self._dose_epoch_ns = time.monotonic_ns()
             # A fresh enable starts a new accumulation. Do not present the
             # previous run's spectrum/elapsed time as belonging to it while
             # the polling worker waits for its next readback.
@@ -2381,6 +2389,7 @@ class MCAController(QWidget):
         if getattr(self, "_replay_hardware_interlocked", False):
             return
         self._mca.clear_spectrum()
+        self._dose_epoch_ns = time.monotonic_ns()
         self._hist_curve.setData([], [])
         self._last_histogram = None
         self._display_histogram = None
@@ -3243,6 +3252,7 @@ class MCAController(QWidget):
 
     def _reset_quality_on_start(self, active: bool) -> None:
         if active:
+            self._dose_epoch_ns = time.monotonic_ns()
             self.quality_label.clear()
             self.quality_label.hide()
 

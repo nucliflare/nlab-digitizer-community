@@ -19,6 +19,8 @@ class McaDoseCalibrationSnapshot:
     pulse_deadtime_ms: float
     acquisition_elapsed_s: float
     roi: tuple[int, int] | None
+    read_at_ns: int | None = None
+    epoch: int = 0
 
 
 @dataclass(frozen=True)

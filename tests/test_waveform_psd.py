@@ -319,6 +319,17 @@ def test_waveform_workbench_indexes_and_reconstructs_ndma(
 
     assert int(dialog.psd_plot._matrix.sum()) == 1
     assert "PSD complete" in dialog.status.text()
+    indexed = dialog._last_psd_result
+    assert indexed is not None and indexed.event_frames.size == 1
+    dialog.histogram_only.setChecked(True)
+    dialog._start_analysis()
+    qtbot.waitUntil(lambda: dialog._analysis_thread is None, timeout=5000)
+    compact = dialog._last_psd_result
+    assert compact is not None and compact.statistics == indexed.statistics
+    np.testing.assert_array_equal(compact.matrix, indexed.matrix)
+    assert not (compact.event_frames.size or compact.event_energy.size or compact.event_ratio.size)
+    assert not dialog.cluster_selection.has_events
+    dialog.histogram_only.setChecked(False)
 
     dialog._request_sparse_analysis()
     qtbot.waitUntil(lambda: dialog._analysis_thread is None, timeout=5000)

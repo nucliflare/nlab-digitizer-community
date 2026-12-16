@@ -243,3 +243,15 @@ def test_root_reader_iterates_tree_and_feeds_psd_accumulator(tmp_path: Path) -> 
     assert info.channel == 0
     assert accumulator.statistics.received == 100
     assert accumulator.statistics.accepted == 100
+
+
+def test_unfinished_capture_marks_committed_subset(tmp_path: Path) -> None:
+    path = tmp_path / "partial.h5"
+    with h5py.File(path, "w") as capture:
+        capture.create_dataset("events", data=_events(20))
+        capture.create_dataset("committed_events", data=15)
+        capture.create_dataset("capture_complete", data=False)
+    info = inspect_psd_event_file(path)
+    assert info.total_events == 15
+    assert info.complete is False
+    assert "partial" in info.integrity.lower()

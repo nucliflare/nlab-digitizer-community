@@ -68,6 +68,8 @@ def export_waveform_cluster(
     if destination.exists():
         raise FileExistsError("Destination exists; choose a new filename (exports never overwrite)")
     native = index.caen_info is None
+    if file_format == "bin" and index.hdf5:
+        raise ValueError("Select ROOT or HDF5 to export clusters from converted Scope data")
     if file_format == "bin" and not native:
         raise ValueError("nlab binary export requires an NDMA source. Use ROOT or HDF5 for CAEN "
                          "to preserve variable record lengths and native timestamp units.")
@@ -77,7 +79,7 @@ def export_waveform_cluster(
     initial = index.path.stat()
     header = b""
     samples_per_frame = index.ndma_frame_samples - SCOPE_TIMESTAMP_WORDS if native else 0
-    if native:
+    if native and not index.hdf5:
         with index.path.open("rb") as stream:
             header = stream.read(FILE_HEADER_STRUCT.size)
         magic, version, _channel, _reserved, _time, frame_samples = (
@@ -157,6 +159,14 @@ def export_waveform_cluster(
                 )
                 datasets["samples"].attrs["unit"] = details["sample_unit"]
                 datasets["timestamp"].attrs["unit"] = details["timestamp_unit"]
+                if native:
+                    h5.attrs.update(
+                        format_version=FILE_VERSION, channel=source.channel, total_frames=count,
+                        samples_per_frame=samples_per_frame, frame_samples=index.ndma_frame_samples,
+                    )
+                    assert index.sample_period_ns is not None
+                    axis = np.arange(samples_per_frame) * index.sample_period_ns
+                    h5.create_dataset("time_ns", data=axis).attrs["unit"] = "nanoseconds"
 
             batch: list[WaveformFrame] = []
             batch_bytes = 0

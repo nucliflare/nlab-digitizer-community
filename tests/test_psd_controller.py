@@ -327,3 +327,54 @@ def test_live_psd_projections_keep_view_box_parity(qtbot: QtBot) -> None:
         for side in ("top", "right"):
             assert not plot.getAxis(side).style["showValues"]
     controller.stop_processing()
+
+
+def test_dropped_batches_cannot_report_complete_psd(qtbot: QtBot) -> None:
+    buffer = McaEventBuffer(max_batches=1)
+    controller = PSDController(buffer, channel=0)
+    qtbot.addWidget(controller)
+    controller.begin_capture(True)
+    for _ in range(2):
+        buffer.append(np.zeros(4, dtype=_LM_EVENT_DTYPE))
+    controller.finish_capture()
+    assert "partial" in controller.status.text().lower()
+    assert "display drops: 4" in controller.status.text()
+    controller.stop_processing()
+
+
+def test_large_live_matrix_defers_only_drawing_and_finishes_at_full_resolution(
+    qtbot: QtBot,
+) -> None:
+    buffer = McaEventBuffer()
+    controller = PSDController(buffer, channel=0)
+    qtbot.addWidget(controller)
+    controller._timer.stop()
+    controller.show()
+    controller.ui.spinEnergyBins.setValue(2048)
+    controller.ui.spinRatioBins.setValue(512)
+    controller.ui.spinRatioBins.editingFinished.emit()
+    controller.begin_capture(True)
+    events = np.zeros(257, dtype=_LM_EVENT_DTYPE)
+    events["trapezoid_energy"] = 1000
+    events["charge_energy"] = 500
+    for _ in range(3):
+        buffer.append(events)
+        controller.process_pending_events()
+    assert controller._live_render_pending
+    assert controller._accumulator.matrix.sum() == 771
+    qtbot.waitUntil(lambda: not controller._live_render_pending)
+    assert controller._psd_image.image.shape == (256, 1024)
+    assert np.nanmax(controller._psd_image.image) == pytest.approx(np.log1p(771))
+    buffer.append(events)
+    controller.finish_capture()
+    assert controller._psd_image.image.shape == (512, 2048)
+    assert controller._accumulator.matrix.sum() == 1028
+    assert not controller._preview_timer.isActive()
+    controller.begin_capture(True)
+    buffer.append(events)
+    controller.process_pending_events()
+    controller.set_capture_error("lost connection")
+    assert controller._psd_image.image.shape == (512, 2048)
+    assert "lost connection" in controller.status.text()
+    assert not controller._preview_timer.isActive()
+    controller.stop_processing()

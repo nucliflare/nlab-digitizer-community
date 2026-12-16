@@ -58,6 +58,44 @@ def load_spectra(path: Path) -> list[Spectrum]:
     return [load_spectrum(path)]
 
 
+def _csv_columns(rows: list[str], delimiter: str | None) -> tuple[list[str] | None, np.ndarray]:
+    """Parse ordinary numeric tables in NumPy, preserving CSV dialects and diagnostics."""
+    if delimiter and len(rows) > 1 and not any('"' in line for line in rows):
+        first = [value.strip() for value in rows[0].split(delimiter)]
+        header = first if any(not _is_number(value) for value in first) else None
+        try:
+            values = np.loadtxt(rows, delimiter=delimiter, comments=None, ndmin=2,
+                                skiprows=int(header is not None))
+        except ValueError:
+            pass  # The CSV reader below also accepts Python float syntax.
+        else:
+            if values.shape[1] != len(first):
+                raise ValueError("CSV spectrum rows have inconsistent column counts")
+            return header, values
+
+    parsed = (
+        [line.split() for line in rows]
+        if delimiter is None and any(len(line.split()) > 1 for line in rows)
+        else [
+            list(map(str.strip, row))
+            for row in csv.reader(rows, delimiter=delimiter or ",")
+        ]
+    )
+    width = len(parsed[0])
+    if width == 0 or any(len(row) != width for row in parsed):
+        raise ValueError("CSV spectrum rows have inconsistent column counts")
+
+    header = parsed[0] if any(not _is_number(value) for value in parsed[0]) else None
+    data_rows = parsed[1:] if header is not None else parsed
+    if not data_rows:
+        raise ValueError("CSV spectrum contains a header but no data")
+    try:
+        data = np.asarray([[float(value) for value in row] for row in data_rows])
+    except ValueError as exc:
+        raise ValueError("CSV spectrum data must be numeric") from exc
+    return header, data
+
+
 def load_csv_spectrum(path: Path) -> Spectrum:
     """Load native or ordinary delimited channel/count spectrum text."""
     path = Path(path)
@@ -89,26 +127,8 @@ def load_csv_spectrum(path: Path) -> Spectrum:
         delimiter = dialect.delimiter
     except csv.Error:
         delimiter = None
-    parsed = (
-        [line.split() for line in rows]
-        if delimiter is None and any(len(line.split()) > 1 for line in rows)
-        else [
-            list(map(str.strip, row))
-            for row in csv.reader(rows, delimiter=delimiter or ",")
-        ]
-    )
-    width = len(parsed[0])
-    if width == 0 or any(len(row) != width for row in parsed):
-        raise ValueError("CSV spectrum rows have inconsistent column counts")
-
-    header = parsed[0] if any(not _is_number(value) for value in parsed[0]) else None
-    data_rows = parsed[1:] if header is not None else parsed
-    if not data_rows:
-        raise ValueError("CSV spectrum contains a header but no data")
-    try:
-        data = np.asarray([[float(value) for value in row] for row in data_rows])
-    except ValueError as exc:
-        raise ValueError("CSV spectrum data must be numeric") from exc
+    header, data = _csv_columns(rows, delimiter)
+    width = data.shape[1]
     if not np.all(np.isfinite(data)):
         raise ValueError("CSV spectrum data contains non-finite values")
 

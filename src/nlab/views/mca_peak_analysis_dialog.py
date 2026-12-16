@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
@@ -95,6 +97,7 @@ from nlab.analysis.spectrum import (
 )
 from nlab.analysis.spectrum_io import export_spectrum_csv, load_spectra
 from nlab.views import theme
+from nlab.views.background_task import BackgroundTask, export_report
 from nlab.views.plot_viewbox import ModifierZoomViewBox, set_frame_only, show_frame_axes
 from nlab.views.tooltips import wrap_tooltip, wrap_widget_tooltips
 from nlab.views.window_flags import make_tool_window
@@ -216,6 +219,7 @@ class McaPeakAnalysisDialog(QDialog):
     def __init__(self, controllers: list[MCAController], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         make_tool_window(self)
+        self._report_task = BackgroundTask(self)
         self.setWindowTitle("MCA Peak Analysis Workbench")
         self.resize(1500, 850)
         self.setMinimumSize(1120, 680)
@@ -894,6 +898,7 @@ class McaPeakAnalysisDialog(QDialog):
         return tab
 
     def _connect_signals(self) -> None:
+        self._load_task = BackgroundTask(self)
         self.load_action.triggered.connect(self._load_files)
         self.refresh_selected_action.triggered.connect(self._refresh_selected)
         self.refresh_all_action.triggered.connect(self._refresh_all)
@@ -1304,12 +1309,11 @@ class McaPeakAnalysisDialog(QDialog):
         self._fit_spectrum_id = None
         self.export_fit_action.setEnabled(False)
         self.report_fit_action.setEnabled(False)
-        self._suggest_peaks()
         self._update_other_spectra()
         self._update_source_status()
         self._update_reference_candidate_filter()
         self._load_compton_editor()
-        self._render()
+        self._suggest_peaks()  # Draw the new selection and its markers in one pass.
 
     def _visibility_changed(self, item: QListWidgetItem) -> None:
         if self._rebuilding_sources:
@@ -1623,31 +1627,49 @@ class McaPeakAnalysisDialog(QDialog):
         )
         if not paths:
             return
-        loaded = 0
-        failures: list[str] = []
-        for raw_path in paths:
-            path = Path(raw_path)
-            try:
-                spectra = load_spectra(path)
-                for spectrum in spectra:
-                    self._add_spectrum(spectrum, select=True)
-                loaded += len(spectra)
-            except (OSError, ValueError) as exc:
-                failures.append(f"{path.name}: {exc}")
-                continue
-            # Loaded with a caveat, for example an N42 energy correction that
-            # left the spectrum on its channel axis.
-            failures.extend(
-                f"{path.name}: {warning}"
-                for spectrum in spectra
-                for warning in _import_warnings(spectrum)
-            )
+        if self._load_task.busy:
+            return
+
+        def load(stop: Event) -> tuple[list[Spectrum], list[str]]:
+            loaded: list[Spectrum] = []
+            failures: list[str] = []
+            for raw_path in paths:
+                if stop.is_set():
+                    break
+                path = Path(raw_path)
+                try:
+                    spectra = load_spectra(path)
+                except (OSError, ValueError) as exc:
+                    failures.append(f"{path.name}: {exc}")
+                    continue
+                loaded.extend(spectra)
+                failures.extend(
+                    f"{path.name}: {warning}"
+                    for spectrum in spectra
+                    for warning in _import_warnings(spectrum)
+                )
+            # The first find_peaks call imports SciPy's signal stack. Keep that
+            # startup cost off the UI thread when selecting the imported spectrum.
+            if loaded and not stop.is_set():
+                importlib.import_module("scipy.signal")
+            return loaded, failures
+
         QSettings().setValue(settings_keys.ANALYSIS_SPECTRUM_FOLDER, str(Path(paths[0]).parent))
-        if self.source_list.count() and self.source_list.currentRow() < 0:
-            self.source_list.setCurrentRow(0)
+        self.load_action.setEnabled(False)
+        self.source_status.setText(f"Loading {len(paths)} files…")
+        self._load_task.start(load, self._spectra_loaded, self._load_failed)
+
+    def _load_failed(self, error: str) -> None:
+        self.load_action.setEnabled(True)
+        self.source_status.setText(f"Spectrum load failed: {error}")
+
+    def _spectra_loaded(self, result: tuple[list[Spectrum], list[str]]) -> None:
+        self.load_action.setEnabled(True)
+        spectra, failures = result
+        self.add_spectra(spectra)
         if failures:
             QMessageBox.warning(self, "Spectrum Load", "\n".join(failures))
-        status = f"Loaded {loaded} spectrum file(s)."
+        status = f"Loaded {len(spectra)} spectrum file(s)."
         current = self._current_spectrum()
         if current is not None and _import_warnings(current):
             status = f"{status} {self.source_status.text()}"
@@ -1697,6 +1719,7 @@ class McaPeakAnalysisDialog(QDialog):
         mask = (spectrum.x >= low) & (spectrum.x <= high)
         if np.count_nonzero(mask) < self.peak_count.value():
             self.fit_status.setText("The fit range is too narrow for peak suggestions.")
+            self._render()
             return
         try:
             centres = suggest_peak_centers(
@@ -1706,6 +1729,7 @@ class McaPeakAnalysisDialog(QDialog):
             )
         except ValueError as exc:
             self.fit_status.setText(str(exc))
+            self._render()
             return
         for line in self._peak_lines:
             try:
@@ -2039,18 +2063,10 @@ class McaPeakAnalysisDialog(QDialog):
             reference_overlay=self._reference_selection_document(),
             y_scale=cast(Literal["linear", "log"], str(self.scale_combo.currentData())),
         )
-        try:
-            bundle = export_peak_fit_report(request, Path(selected))
-        except (OSError, ValueError) as exc:
-            log.exception("Could not create MCA peak-fitting report")
-            QMessageBox.critical(self, "Peak-Fitting Report Failed", str(exc))
-            return
-        QSettings().setValue(settings_keys.ANALYSIS_PEAK_FIT_REPORT_FOLDER, selected)
-        self.workbench_status.setText(f"Peak-fitting report saved to {bundle.directory}.")
-        QMessageBox.information(
-            self,
-            "Peak-Fitting Report Saved",
-            f"Report and data files were saved to:\n{bundle.directory}",
+        export_report(
+            self._report_task, self.workbench_status,
+            settings_keys.ANALYSIS_PEAK_FIT_REPORT_FOLDER, selected,
+            lambda: export_peak_fit_report(request, Path(selected)).directory,
         )
 
     # ------------------------------------------------------------------
@@ -2725,6 +2741,8 @@ class McaPeakAnalysisDialog(QDialog):
         self.close()
 
     def _stop_fit_sync(self) -> None:
+        self._load_task.cancel()
+        self.load_action.setEnabled(True)
         worker = self._fit_worker
         thread = self._fit_thread
         if worker is not None:

@@ -15,9 +15,14 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from nlab.analysis.capture_metadata import capture_connection
+from nlab.analysis.capture_metadata import capture_connection, capture_session_id
 from nlab.analysis.psd_file import inspect_psd_event_file, iter_psd_event_batches
-from nlab.hardware.digitizer.dma import IIO_LM_FILE_VERSION
+from nlab.hardware.digitizer.dma import (
+    IIO_LM_FILE_VERSION,
+    IIO_LM_FRAME_BYTES,
+    IIO_LM_FRAME_RECORDS,
+)
+from nlab.hardware.digitizer.iio_listmode import IIO_LM_EVENT_DTYPE, listmode_start_index
 from nlab.utils.dma_converter import read_file_header
 
 _TICK_NS = 8  # NLab IIO list-mode client schema and HDF5/ROOT writer metadata.
@@ -56,9 +61,35 @@ class TimingValidationResult:
     same_device_metadata: bool | None
     bin_centers_ns: np.ndarray
     bin_counts: np.ndarray
+    session_id: str | None = None
 
 
-def _require_native_file(path: Path) -> int:
+def native_events(events: np.ndarray) -> np.ndarray:
+    """Restore the six IIO fields from native or structured list-mode captures."""
+    if events.dtype == IIO_LM_EVENT_DTYPE:
+        return events
+    names = set(events.dtype.names or ())
+    converted = np.empty(len(events), dtype=IIO_LM_EVENT_DTYPE)
+    aliases = {"trapezoid_energy": "long_gate", "charge_energy": "short_gate"}
+    for field in IIO_LM_EVENT_DTYPE.names or ():
+        key = field if field in names else aliases.get(field, field)
+        if key not in names or events.dtype[key] != IIO_LM_EVENT_DTYPE[field]:
+            raise ValueError(f"Missing or incompatible native list-mode field: {field}")
+        converted[field] = events[key]
+    return converted
+
+
+def _data_ticks(events: np.ndarray, *, first_batch: bool) -> np.ndarray:
+    ticks = events["timestamp"]
+    if first_batch and len(events) and ticks[0] == 1:
+        # Only the full packed payload distinguishes START from data at tick 1.
+        first = native_events(events[:1])
+        if listmode_start_index(first.tobytes()) == 0:
+            return ticks[1:]
+    return ticks
+
+
+def require_native_file(path: Path) -> int:
     info = inspect_psd_event_file(path)
     if info.channel is None:
         raise ValueError(f"{path.name}: channel identity is missing")
@@ -73,8 +104,16 @@ def _require_native_file(path: Path) -> int:
     elif suffix in {".h5", ".hdf5"}:
         with h5py.File(path, "r", swmr=True) as capture:
             events = capture["events"]
+            attrs = capture.attrs
+            converted = (
+                attrs.get("format_version") == IIO_LM_FILE_VERSION
+                and attrs.get("transport_schema") == "opaque[16]"
+                and attrs.get("frame_bytes") == IIO_LM_FRAME_BYTES
+                and attrs.get("frame_records") == IIO_LM_FRAME_RECORDS
+                and attrs.get("record_bytes") == IIO_LM_EVENT_DTYPE.itemsize
+            )
             if (
-                capture.attrs.get("format") != "nlab-mca-listmode"
+                (attrs.get("format") != "nlab-mca-listmode" and not converted)
                 or not isinstance(events, h5py.Dataset)
                 or events.attrs.get("timestamp_unit") != "8 ns ticks"
             ):
@@ -90,7 +129,7 @@ def _require_native_file(path: Path) -> int:
     return info.channel
 
 
-def _capture_device(path: Path) -> tuple[str | None, str, int | None] | None:
+def capture_device(path: Path) -> tuple[str | None, str, int | None] | None:
     connection = capture_connection(path)
     backend, host, port = (connection.get(key) for key in ("backend", "ip", "port"))
     if (backend is not None and not isinstance(backend, str)) or not isinstance(host, str):
@@ -117,8 +156,8 @@ def _scan_stream(
     first = last = previous = None
     for events in iter_psd_event_batches(path):
         _check_cancelled(cancelled)
-        ticks = events["timestamp"]
-        records += len(ticks)
+        ticks = _data_ticks(events, first_batch=records == 0)
+        records += len(events)
         if progress is not None and records - last_reported >= 4_000_000:
             progress(f"Checking channel {channel}: {records:,} records scanned...")
             last_reported = records
@@ -153,9 +192,9 @@ def _sample_overlap(
 ) -> np.ndarray:
     collected: list[np.ndarray] = []
     remaining = _MAX_SAMPLE_EVENTS
-    for events in iter_psd_event_batches(path):
+    for index, events in enumerate(iter_psd_event_batches(path)):
         _check_cancelled(cancelled)
-        ticks = events["timestamp"]
+        ticks = _data_ticks(events, first_batch=index == 0)
         # The first pass has already checked the stream's order. Skip entire
         # batches outside the shared time interval without allocating them.
         if len(ticks) and int(ticks[0]) + shift_ticks > upper and ticks[0] != 0:
@@ -187,15 +226,20 @@ def validate_two_channel_timing(
     """
     if path_a.resolve() == path_b.resolve():
         raise ValueError("Choose two different channel files")
+    if search_window_ns > 80_000:
+        raise ValueError("Search half-window exceeds 80,000 ns")
     if offset_ns % _TICK_NS or search_window_ns % _TICK_NS or search_window_ns < _TICK_NS:
         raise ValueError("Offset and search window must use 8 ns increments")
-    channel_a = _require_native_file(path_a)
-    channel_b = _require_native_file(path_b)
+    channel_a = require_native_file(path_a)
+    channel_b = require_native_file(path_b)
     if channel_a == channel_b:
         raise ValueError("Select files from two different channel indices")
     if channel_a > channel_b:
         raise ValueError("Put the lower-index channel in A and higher-index channel in B")
-    device_a, device_b = _capture_device(path_a), _capture_device(path_b)
+    session_a, session_b = capture_session_id(path_a), capture_session_id(path_b)
+    if session_a and session_b and session_a != session_b:
+        raise ValueError("Files identify different coincidence sessions")
+    device_a, device_b = capture_device(path_a), capture_device(path_b)
     for path, device in ((path_a, device_a), (path_b, device_b)):
         # NDMA v2 identifies the IIO source in its header. Structured files
         # have no versioned transport header, so require their saved IIO
@@ -244,13 +288,10 @@ def validate_two_channel_timing(
     delta_before = sample_b[before] - sample_a
     delta_after = sample_b[after] - sample_a
     nearest = np.where(np.abs(delta_before) <= np.abs(delta_after), delta_before, delta_after)
-    within = nearest[np.abs(nearest) <= search_window_ns // _TICK_NS] * _TICK_NS
-    counts, edges = np.histogram(
-        within,
-        bins=min(2001, 2 * (search_window_ns // _TICK_NS) + 1),
-        range=(-search_window_ns - 0.5, search_window_ns + 0.5),
-    )
-    centers = (edges[:-1] + edges[1:]) / 2
+    half = search_window_ns // _TICK_NS
+    within = nearest[np.abs(nearest) <= half]
+    counts = np.bincount(within + half, minlength=2 * half + 1)
+    centers = np.arange(-half, half + 1, dtype=np.int64) * _TICK_NS
     peak_index = int(np.argmax(counts)) if len(within) else 0
     return TimingValidationResult(
         channel_a=scan_a,
@@ -266,4 +307,5 @@ def validate_two_channel_timing(
         same_device_metadata=same_device_metadata,
         bin_centers_ns=centers,
         bin_counts=counts,
+        session_id=session_a if session_a == session_b else None,
     )

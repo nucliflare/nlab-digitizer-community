@@ -1,4 +1,4 @@
-"""Memory-mapped waveform access for NLab scope and CAEN binary files."""
+"""Bounded waveform access for NLab Scope NDMA, converted HDF5 and CAEN files."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+import h5py
 import numpy as np
 
 from nlab.analysis.caen_file import (
@@ -23,6 +24,7 @@ from nlab.analysis.caen_file import (
 from nlab.hardware.digitizer.dma import (
     FILE_HEADER_STRUCT,
     FILE_MAGIC,
+    FILE_VERSION,
     SCOPE_ADC_SAMPLE_PERIOD_NS,
     SCOPE_TIMESTAMP_WORDS,
 )
@@ -63,6 +65,7 @@ class WaveformFileIndex:
     sample_period_ns: float | None
     ndma_frame_samples: int = 0
     caen_info: CaenFileInfo | None = None
+    hdf5: bool = False
 
     @property
     def frame_count(self) -> int:
@@ -105,9 +108,58 @@ def _binary_signature(path: Path) -> tuple[bytes, int]:
     return prefix, struct.unpack_from("<H", prefix)[0]
 
 
+def _scope_hdf5_index(path: Path) -> WaveformFileIndex:
+    """Check the converted Scope layout without loading the waveform matrix."""
+    with h5py.File(path, "r") as data:
+        if not all(isinstance(data.get(key), h5py.Dataset)
+                   for key in ("waveforms", "timestamps", "time_ns")):
+            raise ValueError("Expected a converted NLab Scope HDF5 file")
+        wave, ticks, axis = data["waveforms"], data["timestamps"], data["time_ns"]
+        attrs = data.attrs
+        if wave.ndim != 2 or attrs.get("format_version") != FILE_VERSION:
+            raise ValueError("Unsupported Scope HDF5 geometry or version")
+        count, samples = wave.shape
+        channel = int(attrs.get("channel", -1))
+        words = samples + SCOPE_TIMESTAMP_WORDS
+        if (min(count, samples) <= 0 or channel < 0
+                or attrs.get("total_frames") != count
+                or attrs.get("samples_per_frame") != samples
+                or attrs.get("frame_samples") != words
+                or wave.dtype != np.dtype("<i2")
+                or ticks.shape != (count,) or ticks.dtype != np.dtype("<u8")
+                or ticks.attrs.get("unit") != "8 ns ticks"):
+            raise ValueError("Inconsistent Scope HDF5 geometry or timestamp units")
+        if axis.shape != (samples,) or axis.dtype.kind not in "iuf":
+            raise ValueError("Invalid Scope HDF5 time axis")
+        # Before 7a2018c, convert_scope used the timestamp tick for the ADC
+        # axis. Accept only that entire linear axis with the old NDMA v1 metadata.
+        legacy = (
+            samples > 1 and axis[1] == 8 and "source_sha256" not in attrs
+            and str(attrs.get("source_file", "")).lower().endswith(".bin")
+            and "recording_timestamp" in attrs
+        )
+        step = 8 if legacy else SCOPE_ADC_SAMPLE_PERIOD_NS
+        for start in range(0, samples, 65536):
+            stop = min(start + 65536, samples)
+            expected = np.arange(start, stop) * step
+            if not np.array_equal(axis[start:stop], expected):
+                raise ValueError("Scope HDF5 time axis differs from raw NDMA sampling")
+        name = "NLab scope HDF5"
+        if legacy:
+            name += " (legacy 8 ns axis corrected to 2 ns per raw sample)"
+            log.warning("%s: %s", path, name)
+        return WaveformFileIndex(
+            path, name, (WaveformSourceChannel(None, channel, count),),
+            _NDMA_SCOPE_SAMPLE_PERIOD_NS, ndma_frame_samples=words, hdf5=True,
+        )
+
+
 def inspect_waveform_file(path: Path) -> WaveformFileSummary:
     """Read only enough metadata to route a file to a Scope panel."""
     prefix, header_word = _binary_signature(path)
+    if prefix == b"\x89HDF":
+        index = _scope_hdf5_index(path)
+        return WaveformFileSummary(path, index.format_name, index.channel)
     if prefix == FILE_MAGIC:
         with path.open("rb") as stream:
             header = read_file_header(stream)
@@ -116,7 +168,7 @@ def inspect_waveform_file(path: Path) -> WaveformFileSummary:
         return WaveformFileSummary(path, "NLab scope NDMA", header["channel"])
     if not is_caen_header(header_word):
         raise ValueError(
-            "Unsupported waveform binary; expected NDMA or a CAEN 0xCAEx file"
+            "Unsupported waveform binary. Expected NDMA, converted Scope HDF5 or CAEN 0xCAEx"
         )
     info = inspect_caen_file(path)
     if not info.has_waveforms:
@@ -132,6 +184,14 @@ def build_waveform_file_index(
 ) -> WaveformFileIndex:
     """Inspect a waveform file and build only the index its format needs."""
     prefix, header_word = _binary_signature(path)
+    if prefix == b"\x89HDF":
+        if cancelled is not None and cancelled():
+            raise WaveformIndexCancelledError
+        index = _scope_hdf5_index(path)
+        if progress is not None:
+            size = path.stat().st_size
+            progress(size, size)
+        return index
     if prefix == FILE_MAGIC:
         with path.open("rb") as stream:
             header = read_file_header(stream)
@@ -224,14 +284,20 @@ def build_waveform_file_index(
 
 
 class MappedWaveformFile:
-    """Hold one file mapping and copy only the frame selected for display."""
+    """Own one read-only mapping or HDF5 handle per consumer."""
 
     def __init__(self, index: WaveformFileIndex) -> None:
         self.index = index
+        self._h5 = h5py.File(index.path, "r") if index.hdf5 else None
+        if self._h5 is not None:
+            return
         self._stream = index.path.open("rb")
         self._mapped = mmap.mmap(self._stream.fileno(), length=0, access=mmap.ACCESS_READ)
 
     def close(self) -> None:
+        if self._h5 is not None:
+            self._h5.close()
+            return
         self._mapped.close()
         self._stream.close()
 
@@ -241,6 +307,11 @@ class MappedWaveformFile:
         source = self.index.channels[source_index]
         if not 0 <= frame_index < source.frame_count:
             raise IndexError(f"waveform frame {frame_index} is out of range")
+        if self._h5 is not None:
+            return WaveformFrame(
+                samples=self._h5["waveforms"][frame_index],
+                timestamp=int(self._h5["timestamps"][frame_index]), channel=source.channel,
+            )
         if self.index.caen_info is not None:
             offsets = source.offsets
             assert offsets is not None
@@ -350,6 +421,11 @@ class MappedWaveformFile:
                 complete=np.zeros(frame_count, dtype=np.bool_),
             )
         frame_samples = self.index.ndma_frame_samples
+        if self._h5 is not None:
+            return WaveformBatch(
+                self._h5["waveforms"][first_frame:last_frame + 1:stride, :sample_count],
+                np.ones(frame_count, dtype=np.bool_),
+            )
         if stride == 1:
             offset = (
                 FILE_HEADER_STRUCT.size

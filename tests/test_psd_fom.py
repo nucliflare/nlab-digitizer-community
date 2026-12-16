@@ -127,6 +127,7 @@ def test_offline_plot_fits_on_button_and_toggles_guides(qtbot: QtBot) -> None:
     assert not plot.fom_widget.copy_button.isEnabled()
 
     QTest.mouseClick(plot.fom_widget.fit_button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: not plot.fom_widget._fit_task.busy)
 
     assert plot.fom_widget.last_fit is not None
     assert plot.fom_widget.last_fit.fom == pytest.approx(1.7, rel=0.12)
@@ -436,6 +437,7 @@ def test_offset_checkbox_invalidates_fit_and_controls_continuous_model(
     assert widget._continuous_timer.isActive()
     # Exercise model routing without depending on GUI timer scheduling.
     widget._continuous_timer.timeout.emit()
+    qtbot.waitUntil(lambda: not widget._fit_task.busy)
     fitter.assert_called_once()
     assert fitter.call_args.kwargs["use_background"] is False
     assert fitter.call_args.kwargs["max_nfev"] == 400

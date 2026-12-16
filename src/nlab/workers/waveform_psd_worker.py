@@ -37,6 +37,7 @@ class WaveformPsdWorker(BaseWorker):
         settings: WaveformPsdSettings,
         stride: int = 1,
         maximum_events: int = 0,
+        retain_events: bool = True,
     ) -> None:
         super().__init__()
         if not 0 <= source_index < len(index.channels):
@@ -48,6 +49,7 @@ class WaveformPsdWorker(BaseWorker):
         self._settings = settings
         self._stride = stride
         self._maximum_events = maximum_events
+        self._retain_events = retain_events
         self._stop_event = threading.Event()
 
     def run(self) -> None:
@@ -87,7 +89,10 @@ class WaveformPsdWorker(BaseWorker):
                     complete=batch.complete,
                     stored_long=batch.long_gate,
                     stored_short=batch.short_gate,
-                    frame_indices=(processed + np.arange(count, dtype=np.int64)) * self._stride,
+                    frame_indices=(
+                        (processed + np.arange(count, dtype=np.int64)) * self._stride
+                        if self._retain_events else None
+                    ),
                 )
                 # NDMA batches can be zero-copy mmap views. Release the final
                 # view before ``reader.close()`` invalidates the mapping.

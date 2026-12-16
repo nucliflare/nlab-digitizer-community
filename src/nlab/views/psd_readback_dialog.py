@@ -35,6 +35,7 @@ from nlab.analysis.psd import PsdAccumulator
 from nlab.analysis.psd_energy_fom import PsdEnergyFomRequest
 from nlab.analysis.psd_file import PsdEventFileInfo, inspect_psd_event_file
 from nlab.help.context import HelpContext
+from nlab.views.background_task import BackgroundTask, export_report
 from nlab.views.help_dialog import HelpDialog
 from nlab.views.numeric_controls import keep_enter_in_fields
 from nlab.views.offline_psd_plot import OfflinePsdPlot
@@ -56,6 +57,7 @@ class PsdReadbackDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         make_tool_window(self)
+        self._report_task = BackgroundTask(self)
         self._set_current_file(None)
         self.setModal(False)
         self.resize(1180, 760)
@@ -337,9 +339,10 @@ class PsdReadbackDialog(QDialog):
                 "The PSD matrix was rebuilt. Press Fit slices to fit the new matrix."
             )
         stats = accumulator.statistics
+        integrity = self._source_info.integrity if self._source_info else ""
         self.status.setText(
             f"Loaded {processed:,} events from {source}. Accepted {stats.accepted:,}; "
-            f"zero energy {stats.zero_total:,}; outside view {stats.outside_range:,}."
+            f"zero energy {stats.zero_total:,}; outside view {stats.outside_range:,}. {integrity}"
         )
 
     def _failed(self, message: str) -> None:
@@ -551,6 +554,8 @@ class PsdReadbackDialog(QDialog):
                     info.channel if info.channel is not None else "Not embedded in source file"
                 ),
                 "declared source events": info.total_events,
+                "source integrity": info.integrity,
+                "ignored trailing bytes": info.trailing_bytes,
             },
             statistics={
                 "processed events": self._processed_events,
@@ -559,21 +564,10 @@ class PsdReadbackDialog(QDialog):
                 "outside-view events": accumulator.statistics.outside_range,
             },
         )
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            bundle = export_psd_report(request, Path(selected))
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            log.exception("Could not create PSD readback report")
-            QMessageBox.critical(self, "PSD Report Failed", str(exc))
-            return
-        finally:
-            QApplication.restoreOverrideCursor()
-        QSettings().setValue(settings_keys.ANALYSIS_PSD_REPORT_FOLDER, selected)
-        self.status.setText(f"PSD report saved to {bundle.directory}.")
-        QMessageBox.information(
-            self,
-            "PSD Report Saved",
-            f"Report and data files were saved to:\n{bundle.directory}",
+        export_report(
+            self._report_task, self.status,
+            settings_keys.ANALYSIS_PSD_REPORT_FOLDER, selected,
+            lambda: export_psd_report(request, Path(selected)).directory,
         )
 
     def _energy_fom_request(self) -> PsdEnergyFomRequest:
@@ -591,14 +585,20 @@ class PsdReadbackDialog(QDialog):
         if self._energy_fom_dialog is None:
             self._energy_fom_dialog = PsdEnergyFomDialog(self._energy_fom_request, self)
             self._energy_fom_dialog.energy_roi_requested.connect(self._use_energy_slice)
+            self.plot.energy_region.sigRegionChanged.connect(self._cancel_pending_slices)
         dialog = self._energy_fom_dialog
         info = self._source_info
         if info is not None:
             dialog.default_csv_path = info.path.with_name(f"{info.path.stem}_fom_vs_energy.csv")
-        dialog.refit()
         dialog.show()
+        dialog.refit()
         dialog.raise_()
         dialog.activateWindow()
+
+    def _cancel_pending_slices(self) -> None:
+        dialog = self._energy_fom_dialog
+        if dialog is not None and dialog.fitting:
+            dialog.invalidate("Energy ROI changed. Press Fit slices to update.")
 
     def _use_energy_slice(self, low: float, high: float) -> None:
         """Make a FOM-vs-energy slice the FOM energy ROI and refit the FOM panel there."""

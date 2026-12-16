@@ -31,6 +31,7 @@ Graham, C., Todd, E., Wilson, C., et al. (2026). Light output-dependent
 from __future__ import annotations
 
 import csv
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -141,7 +142,9 @@ def slice_bounds(events: np.ndarray, slices: int, spacing: SliceSpacing) -> list
     return [(int(low), int(high)) for low, high in zip(edges[:-1], edges[1:], strict=True)]
 
 
-def fit_energy_slices(request: PsdEnergyFomRequest) -> PsdEnergyFomResult:
+def fit_energy_slices(
+    request: PsdEnergyFomRequest, *, cancelled: Callable[[], bool] | None = None,
+) -> PsdEnergyFomResult:
     """Fit every slice of the energy ROI, and the whole ROI, with one fit setting."""
     matrix = np.asarray(request.matrix)
     if matrix.ndim != 2 or 0 in matrix.shape:
@@ -161,6 +164,8 @@ def fit_energy_slices(request: PsdEnergyFomRequest) -> PsdEnergyFomResult:
     events_per_bin = matrix[first:last].sum(axis=1, dtype=np.float64)
 
     def fit_bins(low: int, high: int) -> PsdEnergySlice:
+        if cancelled is not None and cancelled():
+            raise InterruptedError("Slice fitting cancelled")
         counts = matrix[low:high].sum(axis=0, dtype=np.float64)
         events = int(counts.sum())
         edges = (float(energy_edges[low]), float(energy_edges[high]))

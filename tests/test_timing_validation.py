@@ -304,3 +304,42 @@ def test_timing_offset_survives_application_settings_round_trip(
     assert dialog.offset_ns.value() == 40
     dialog.offset_ns.setValue(48)
     assert window.configuration_settings()["timing_channel_b_offset_ns"] == 48
+
+
+@pytest.mark.parametrize("half_width", [48, 80, 800, 80_000])
+@pytest.mark.parametrize("delay", [-5, 0, 5])
+def test_exact_tick_peak_across_windows(tmp_path: Path, half_width: int, delay: int) -> None:
+    ticks = np.arange(1000, 21000, 200, dtype=np.int64)
+    a = _native_file(tmp_path / "a.bin", 0, ticks)
+    b = _native_file(tmp_path / "b.bin", 1, ticks + delay)
+    result = validate_two_channel_timing(a, b, search_window_ns=half_width)
+    assert result.peak_delay_ns == 8 * delay
+    # With a wide window the first A may also match the next B at the overlap edge.
+    expected_peak = 100 if delay == 0 else 98
+    assert result.peak_pairs == expected_peak
+    assert result.matched_a == expected_peak + int(delay < 0 and half_width == 80_000)
+
+
+def test_start_is_not_a_pair_and_sessions_must_match(tmp_path: Path) -> None:
+    paths = [tmp_path / f"ch{i}.bin" for i in range(2)]
+    for i, path in enumerate(paths):
+        events = np.zeros(1024, dtype=_LM_EVENT_DTYPE)
+        events["timestamp"][:4] = [1, 1000 + i * 50, 2000 + i * 50, 3000 + i * 50]
+        events["marker"][0] = 0xc0
+        events["trapezoid_energy"][1:4] = 100
+        path.write_bytes(_file_header_bytes(i, version=IIO_LM_FILE_VERSION) + events.tobytes())
+    result = validate_two_channel_timing(paths[0], paths[1], search_window_ns=80)
+    assert result.matched_a == 0
+    assert result.channel_a.usable_events == 3
+    assert result.channel_a.first_tick == 1000
+    for i, path in enumerate(paths):
+        path.with_suffix(".yaml").write_text(
+            f"measurement:\n  coincidence:\n    session_id: run{i}\n", encoding="utf-8"
+        )
+    with pytest.raises(ValueError, match="different.*sessions"):
+        validate_two_channel_timing(paths[0], paths[1])
+
+
+def test_nonzero_payload_at_tick_one_is_data(tmp_path: Path) -> None:
+    a, b = [_native_file(tmp_path / f"{i}.bin", i, np.array([1, 100])) for i in range(2)]
+    assert validate_two_channel_timing(a, b).matched_a == 2

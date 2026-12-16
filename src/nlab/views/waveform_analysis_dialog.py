@@ -54,6 +54,7 @@ from nlab.analysis.waveform_psd import (
     integrate_waveform,
 )
 from nlab.help.context import HelpContext
+from nlab.views.background_task import BackgroundTask, export_report
 from nlab.views.gui_gc import install_gui_garbage_collector
 from nlab.views.help_dialog import HelpDialog
 from nlab.views.numeric_controls import keep_enter_in_fields
@@ -72,6 +73,7 @@ from nlab.views.waveform_cluster_export_dialog import (
 )
 from nlab.views.waveform_cluster_selection import WaveformClusterSelection
 from nlab.views.waveform_mca_transfer_dialog import McaGateTransferTarget, WaveformMcaTransferDialog
+from nlab.views.waveform_population_panel import PopulationSource, WaveformPopulationPanel
 from nlab.views.waveform_spectrum_panel import (
     WaveformSpectrumPanel,
     WaveformSpectrumSource,
@@ -99,6 +101,7 @@ class _WaveformAnalysisContext:
     maximum_events: int
     analysis_kind: AnalysisKind
     sample_period_ns: float
+    retain_events: bool = True
     optimization: WaveformFomOptimizationResult | None = None
 
 
@@ -117,6 +120,7 @@ class WaveformAnalysisDialog(QDialog):
                  gate_targets: Callable[[], Sequence[McaGateTransferTarget]] | None = None) -> None:
         super().__init__(parent)
         make_tool_window(self)
+        self._report_task = BackgroundTask(self)
         install_gui_garbage_collector()
         self._gate_targets = gate_targets
         self._set_current_file(None)
@@ -263,7 +267,8 @@ class WaveformAnalysisDialog(QDialog):
         self.gate_start_line = self._gate_line("#2a9d8f")
         self.short_end_line = self._gate_line("#e9c46a")
         self.long_end_line = self._gate_line("#e76f51")
-        self.plot_splitter.addWidget(self.waveform_widget)
+        self.population = WaveformPopulationPanel(self.waveform_widget, self)
+        self.plot_splitter.addWidget(self.population)
 
         self.psd_plot = OfflinePsdPlot(self)
         self.cluster_selection = WaveformClusterSelection(self.psd_plot.matrix_plot, self)
@@ -271,6 +276,9 @@ class WaveformAnalysisDialog(QDialog):
         self.cluster_selection.selection_changed.connect(self._cluster_selection_changed)
         self.cluster_selection.frame_requested.connect(self._show_cluster_frame)
         self.cluster_selection.average_button.toggled.connect(self._toggle_cluster_average)
+        self.population.group_opened.connect(
+            lambda: self.cluster_selection.average_button.setChecked(False)
+        )
         self.waveform_selection_checkbox = QCheckBox("Waveform selection tools", self)
         self.waveform_selection_checkbox.setChecked(True)
         self.waveform_selection_checkbox.setProperty("nlabHelpTopic", "waveform-clusters")
@@ -290,7 +298,7 @@ class WaveformAnalysisDialog(QDialog):
         self.plot_splitter.addWidget(self.analysis_tabs)
         self.plot_splitter.setStretchFactor(0, 1)
         self.plot_splitter.setStretchFactor(1, 3)
-        self.plot_splitter.setSizes([220, 520])
+        self.plot_splitter.setSizes([280, 500])
         splitter.addWidget(self.plot_splitter)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
@@ -337,6 +345,7 @@ class WaveformAnalysisDialog(QDialog):
         for control in (self.energy_bins, self.energy_max, self.ratio_bins,
                         self.ratio_min, self.ratio_max, self.event_stride, self.maximum_events):
             control.valueChanged.connect(self._invalidate_cluster_if_stale)
+            control.valueChanged.connect(self._update_memory_estimate)
         self.close_button.clicked.connect(self.reject)
         wrap_widget_tooltips(self)
         self._build_menu_bar(root)
@@ -405,7 +414,7 @@ class WaveformAnalysisDialog(QDialog):
         self._menu_button(view_menu, "FOM fit &guides", self.psd_plot.fom_widget.guides_checkbox)
         view_menu.addSeparator()
         reset_action = view_menu.addAction("Reset &waveform zoom")
-        reset_action.triggered.connect(lambda: self.waveform_plot.autoRange())
+        reset_action.triggered.connect(self.population.reset_zoom)
 
         self.help_menu = help_menu = self.menu_bar.addMenu("&Help")
         guide_action = help_menu.addAction("Workbench &guide...")
@@ -460,6 +469,7 @@ class WaveformAnalysisDialog(QDialog):
             return
         markers: list[pg.InfiniteLine] = []
         try:
+            self.population.show_single()
             self._auto_preview_timer.stop()
             baseline_start, baseline_end, start, short, end = self._gate_indices()
             if not 0 <= baseline_start < baseline_end <= start < short <= end <= len(
@@ -506,9 +516,10 @@ class WaveformAnalysisDialog(QDialog):
         assert index is not None and context is not None
         assert frames is not None and result is not None
         filters = ["ROOT waveforms (*.root)", "HDF5 waveforms (*.h5 *.hdf5)"]
-        if index.caen_info is None:
+        binary = index.caen_info is None and not index.hdf5
+        if binary:
             filters.insert(0, "nlab waveform binary (*.bin)")
-        suffix = ".bin" if index.caen_info is None else ".root"
+        suffix = ".bin" if binary else ".root"
         destination, selected_filter = QFileDialog.getSaveFileName(
             self, "Export Selected Waveform Cluster",
             str(index.path.with_name(index.path.stem + "_cluster" + suffix)),
@@ -629,6 +640,14 @@ class WaveformAnalysisDialog(QDialog):
         self.maximum_events = QSpinBox(self)
         self.maximum_events.setRange(0, _MAX_QT_INDEX)
         self.maximum_events.setSpecialValueText("All")
+        self.histogram_only = QCheckBox("Skip cluster index", self)
+        self.histogram_only.setToolTip(
+            "Skip the per-event cluster index. To select, average or export a cluster, "
+            "uncheck this option and run the analysis again."
+        )
+        self.memory_estimate = QLabel(self)
+        self.memory_estimate.setWordWrap(True)
+        self.histogram_only.toggled.connect(self._cluster_mode_changed)
         self.optimization_events = QSpinBox(self)
         self.optimization_events.setRange(100, 1_000_000)
         self.optimization_events.setValue(20_000)
@@ -655,6 +674,8 @@ class WaveformAnalysisDialog(QDialog):
         form.addRow("Ratio maximum:", self.ratio_max)
         form.addRow("Event stride:", self.event_stride)
         form.addRow("Maximum events:", self.maximum_events)
+        form.addRow(self.histogram_only)
+        form.addRow(self.memory_estimate)
         form.addRow("Optimization events:", self.optimization_events)
         form.addRow("Gate search radius:", self.optimization_radius)
         form.addRow("Search mode:", self.exhaustive_search)
@@ -701,7 +722,7 @@ class WaveformAnalysisDialog(QDialog):
             self,
             "Open Waveform File",
             folder,
-            "Waveform binaries (*.bin *.BIN);;All files (*)",
+            "Waveforms (*.bin *.BIN *.h5 *.hdf5);;All files (*)",
         )
         if path_text:
             self.open_path(Path(path_text))
@@ -801,9 +822,33 @@ class WaveformAnalysisDialog(QDialog):
         self._update_optimize_button()
         self._update_gate_transfer_action()
 
+    def _update_memory_estimate(self) -> None:
+        channel = self.source_combo.currentIndex()
+        if self._index is None or channel < 0:
+            self.memory_estimate.clear()
+            return
+        stride = self.event_stride.value()
+        frames = (self._index.channels[channel].frame_count + stride - 1) // stride
+        frames = min(frames, self.maximum_events.value() or frames)
+        matrix = self.energy_bins.value() * self.ratio_bins.value() * 8
+        index = 0 if self.histogram_only.isChecked() else 24 * frames
+        self.memory_estimate.setText(
+            f"Matrix {matrix / 2**20:.1f} MiB • cluster index up to {index / 2**20:.1f} MiB"
+        )
+        self.memory_estimate.setToolTip("Excludes transient buffers, plots and file mapping.")
+
+    def _cluster_mode_changed(self, histogram_only: bool) -> None:
+        self._update_memory_estimate()
+        self.cluster_selection.invalidate()
+        self.waveform_selection_checkbox.setEnabled(not histogram_only)
+        if histogram_only:
+            self.waveform_selection_checkbox.setChecked(False)
+
     def _source_changed(self) -> None:
+        self._update_memory_estimate()
         if self._index is None or self.source_combo.currentIndex() < 0:
             return
+        self.population.set_source(None)
         self.cluster_selection.invalidate()
         self.spectrum_panel.clear()
         self._last_psd_result = None
@@ -826,15 +871,19 @@ class WaveformAnalysisDialog(QDialog):
             self._index is not None and (selected is None or len(selected) > 0),
         )
         if selected is not None and not len(selected):
+            self.population.set_source(None)
             self._frame = None
             self.raw_curve.clear()
             self.oriented_curve.clear()
             self.cluster_selection.set_current_frame(-1)
             self.preview_status.setText("No waveforms inside the selected PSD region.")
-        elif not active and self._frame is None and self._reader is not None:
-            self._show_frame()
-        elif not active and self._frame is not None:
-            self._preview()
+        elif not active:
+            # Clearing a cluster must not expand an All request to the entire file.
+            self.population.show_single()
+            if self._frame is None and self._reader is not None:
+                self._show_frame()
+            elif self._frame is not None:
+                self._preview()
         self._update_export_action()
 
     def _show_cluster_frame(self, frame: int) -> None:
@@ -857,6 +906,7 @@ class WaveformAnalysisDialog(QDialog):
                 self._average_worker.stop()
             button.setText("Show average waveform")
             return
+        self.population.show_single()
         frames = self._selected_frame_indices
         context = self._last_report_context
         if (self._index is None or frames is None or not len(frames)
@@ -936,7 +986,8 @@ class WaveformAnalysisDialog(QDialog):
             return False
         try:
             return (
-                context.settings == self._settings()
+                context.retain_events and not self.histogram_only.isChecked()
+                and context.settings == self._settings()
                 and context.sample_period_ns == self.sample_period.value()
                 and context.stride == self.event_stride.value() * (
                     _AUTO_PREVIEW_STRIDE_MULTIPLIER if context.analysis_kind == "sparse" else 1
@@ -957,6 +1008,7 @@ class WaveformAnalysisDialog(QDialog):
         try:
             self._frame = reader.frame(self.frame_spin.value(), self.source_combo.currentIndex())
         except (IndexError, OSError, ValueError) as exc:
+            self.population.set_source(None)
             self.status.setText(f"Could not read waveform: {exc}")
             return
         samples = self._frame.samples
@@ -1087,10 +1139,12 @@ class WaveformAnalysisDialog(QDialog):
             settings = self._settings()
             charge = integrate_waveform(self._frame.samples, settings)
         except ValueError as exc:
+            self.population.set_source(None)
             self.preview_status.setText(f"Gate configuration is invalid: {exc}")
             self.oriented_curve.clear()
             return
         if charge is None:
+            self.population.set_source(None)
             self.preview_status.setText("Displayed waveform is shorter than the long gate.")
             self.oriented_curve.clear()
             return
@@ -1098,6 +1152,11 @@ class WaveformAnalysisDialog(QDialog):
         oriented = charge.baseline + settings.polarity * (samples - charge.baseline)
         times = np.arange(len(samples), dtype=np.float64) * self.sample_period.value()
         self.oriented_curve.setData(times, oriented)
+        if self._index is not None:
+            self.population.set_source(PopulationSource(
+                self._index, self.source_combo.currentIndex(), settings, self.sample_period.value(),
+                self.frame_spin.value(), self._selected_frame_indices,
+            ))
         if self._average is not None:
             average_times = np.arange(len(self._average.samples)) * self.sample_period.value()
             # Match the normalized individual pulse's vertical reference without
@@ -1373,6 +1432,7 @@ class WaveformAnalysisDialog(QDialog):
                 settings=settings,
                 stride=stride,
                 maximum_events=maximum_events,
+                retain_events=not self.histogram_only.isChecked(),
             )
         except ValueError as exc:
             self.status.setText(f"Invalid PSD settings: {exc}")
@@ -1404,6 +1464,7 @@ class WaveformAnalysisDialog(QDialog):
             stride=stride,
             maximum_events=maximum_events,
             analysis_kind=kind,
+            retain_events=not self.histogram_only.isChecked(),
             sample_period_ns=self.sample_period.value(),
             optimization=(
                 self._pending_optimized_reconstruction.result
@@ -1460,6 +1521,8 @@ class WaveformAnalysisDialog(QDialog):
             self.cluster_selection.set_current_frame(self.frame_spin.value())
         stats = value.statistics
         comparison = ""
+        if self._last_report_context is not None and not self._last_report_context.retain_events:
+            comparison = " Histogram only. Recalculate with the index for cluster selection."
         if len(value.stored_long):
             nonzero = value.stored_long > 0
             if np.any(nonzero):
@@ -1600,6 +1663,7 @@ class WaveformAnalysisDialog(QDialog):
             self.ratio_max,
             self.event_stride,
             self.maximum_events,
+            self.histogram_only,
             self.optimization_events,
             self.optimization_radius,
             self.exhaustive_search,
@@ -1720,6 +1784,7 @@ class WaveformAnalysisDialog(QDialog):
             "short-gate end time ns": settings.short_end * context.sample_period_ns,
             "long-gate end time ns": settings.long_end * context.sample_period_ns,
             "event stride used": context.stride,
+            "cluster index retained": context.retain_events,
             "maximum events": (context.maximum_events if context.maximum_events else "All"),
             "analysis mode": context.analysis_kind,
             "PSD ratio definition": "(Qlong - Qshort) / Qlong",
@@ -1764,26 +1829,16 @@ class WaveformAnalysisDialog(QDialog):
                 "outside-view waveforms": result.statistics.outside_range,
             },
         )
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            bundle = export_psd_report(request, Path(selected))
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            log.exception("Could not create waveform PSD report")
-            QMessageBox.critical(self, "Waveform PSD Report Failed", str(exc))
-            return
-        finally:
-            QApplication.restoreOverrideCursor()
-        QSettings().setValue(settings_keys.ANALYSIS_WAVEFORM_REPORT_FOLDER, selected)
-        self.status.setText(f"Waveform PSD report saved to {bundle.directory}.")
-        QMessageBox.information(
-            self,
-            "Waveform PSD Report Saved",
-            f"Report and data files were saved to:\n{bundle.directory}",
+        export_report(
+            self._report_task, self.status,
+            settings_keys.ANALYSIS_WAVEFORM_REPORT_FOLDER, selected,
+            lambda: export_psd_report(request, Path(selected)).directory,
         )
 
     def close_file(self) -> None:
         if not self._stop_cluster_export_sync():
             return
+        self.memory_estimate.clear()
         self._stop_average_sync()
         self.spectrum_panel.clear()
         self._auto_preview_timer.stop()
@@ -1792,6 +1847,7 @@ class WaveformAnalysisDialog(QDialog):
         self._stop_optimization_sync()
         self._stop_index_sync()
         self.cluster_selection.invalidate()
+        self.population.set_source(None)
         if self._reader is not None:
             self._reader.close()
         self._reader = None
@@ -1877,6 +1933,7 @@ class WaveformAnalysisDialog(QDialog):
     def close_without_prompt(self) -> None:
         if not self._stop_cluster_export_sync():
             return
+        self.population.set_source(None)
         self._stop_average_sync()
         self.spectrum_panel.stop_sync()
         self._stop_analysis_sync()
@@ -1897,6 +1954,7 @@ class WaveformAnalysisDialog(QDialog):
         if not self._stop_cluster_export_sync():
             event.ignore()
             return
+        self.population.set_source(None)
         self._stop_average_sync()
         self.spectrum_panel.stop_sync()
         self._stop_analysis_sync()

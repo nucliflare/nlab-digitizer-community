@@ -61,6 +61,7 @@ from nlab.utils.recording_paths import measurement_folder
 from nlab.utils.settings_io import write_configuration
 from nlab.views import theme
 from nlab.views.app_events import application_event_hub
+from nlab.views.background_task import BackgroundTask
 from nlab.views.energy_axis import CalibratedEnergyAxis
 from nlab.views.image_display import transparent_sparse_bins
 from nlab.views.panel_status import PanelStatus
@@ -175,6 +176,7 @@ class CoincidenceController(QWidget):
         self._analysis_epochs: list[dict[str, object]] = []
         self._firmware_identity_snapshot: list[dict[str, object]] = []
         self._matrix_exports: list[str] = []
+        self._export_task = BackgroundTask(self)
         self._timing_pending = False
         self._matrix_pending = False
         self._build_ui()
@@ -656,6 +658,10 @@ class CoincidenceController(QWidget):
         self.btnExportMatrix.setEnabled(True)
 
     def _export_matrix(self) -> None:
+        if self._export_task.busy:
+            self.status.setText("A matrix export is already in progress.")
+            return
+        session_id = self._session_id
         snapshot, replay = self._last_rendered_snapshot, self._held_replay
         if snapshot is None and self._analysis is not None:
             snapshot, replay = self._analysis.result()[0], None
@@ -684,34 +690,38 @@ class CoincidenceController(QWidget):
         path = Path(filename)
         if not path.suffix:
             path = path.with_suffix(".root" if "ROOT" in selected_filter else ".h5")
-        try:
-            export_coincidence_matrix(
-                path,
-                prompt=snapshot.prompt_matrix,
-                random=snapshot.random_matrix,
-                random_scale=random_scale,
-                metadata={
-                    **metadata,
-                    "matrix_display": {
-                        "mode": self.matrix_mode.currentData(),
-                        "scale": self.matrix_scale.currentData(),
-                        "ch0_projection_gate": list(self.matrix_gate_ch0.getRegion()),
-                        "ch1_projection_gate": list(self.matrix_gate_ch1.getRegion()),
-                    },
-                },
-            )
-        except (OSError, RuntimeError, ValueError) as exc:
-            log.exception("Could not export coincidence matrix")
-            self.status.setText(f"Matrix export failed: {exc}")
-            return
-        if replay is not None:
-            # A replay is read-only and belongs to no measurement manifest.
-            self.status.setText(f"Coincidence replay matrix exported to {path}")
-            return
-        self._matrix_exports.append(str(path))
-        if self._session_manifest is not None:
-            write_configuration(self._session_manifest, self._session_record())
-        self.status.setText(f"Coincidence matrix exported to {path}")
+        metadata["matrix_display"] = {
+            "mode": self.matrix_mode.currentData(),
+            "scale": self.matrix_scale.currentData(),
+            "ch0_projection_gate": list(self.matrix_gate_ch0.getRegion()),
+            "ch1_projection_gate": list(self.matrix_gate_ch1.getRegion()),
+        }
+
+        def saved(_result: object) -> None:
+            if replay is not None:
+                self.status.setText(f"Coincidence replay matrix exported to {path}")
+                return
+            # A different acquisition can start during the save dialog or file write.
+            if self._session_id != session_id:
+                self.status.setText(f"Previous measurement matrix exported to {path}")
+                return
+            self._matrix_exports.append(str(path))
+            if self._session_manifest is not None:
+                try:
+                    write_configuration(self._session_manifest, self._session_record())
+                except OSError as exc:
+                    self.status.setText(f"Matrix saved to {path}. Manifest update failed: {exc}")
+                    return
+            self.status.setText(f"Coincidence matrix exported to {path}")
+
+        self.status.setText("Exporting coincidence matrix…")
+        self._export_task.start(
+            lambda _: export_coincidence_matrix(
+                path, prompt=snapshot.prompt_matrix, random=snapshot.random_matrix,
+                random_scale=random_scale, metadata=metadata,
+            ),
+            saved, lambda error: self.status.setText(f"Matrix export failed: {error}"),
+        )
 
     def _session_record(self) -> dict[str, object]:
         """The session YAML of the current or last measurement, with its exports."""

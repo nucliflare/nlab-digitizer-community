@@ -11,12 +11,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Tools → Coincidence Offline Workbench reads a completed session manifest
+  or a pair of native list-mode files. It supports recalculation with edited
+  settings, timing fits, gated projections and HDF5 or ROOT matrix export.
+- Waveform Analysis opens converted Scope HDF5 files, identifies older
+  exports with incorrect sample spacing, estimates memory use and can
+  reconstruct PSD without retaining a cluster index.
+- Waveform Analysis adds Overlay, Persistence and Statistics views for
+  consecutive frames or PSD cluster matches. Compare pulses by frame start,
+  peak, constant fraction or trigger level, with mean, median and a
+  10th–90th percentile band available in Statistics.
+- MCA Energy Calibration saves and reopens editable JSON drafts with
+  spectra and incomplete reference points.
+
 - Coincidence shows per-channel CFD coverage and the share of selected
   events with prompt partners. It flags low coverage, out-of-range estimates,
   peaks near timing boundaries and possible one-tick shifts between live runs.
 - MCA highlights acquisition counter warnings. Scope Auto Setup reports
   measured pulse characteristics and suggests channel-specific CFD window
   and pole-zero checks without changing MCA settings.
+
+### Changed
+
+- External device tables align register names, right-align numeric values
+  and centre checkboxes. Alternating row shading replaces the cell grid.
+  Unit symbols in the tables preserve the original values and scales.
+- MCA imports a batch of spectra in one list update. PSD fitting and
+  report and matrix exports run in the background. Conversion progress
+  leaves the main window accessible.
+- Large live PSD images use a throttled peak preview. Accumulation,
+  projections and final images keep the requested resolution.
+- Dose logger CSV rows distinguish repeated snapshots, fresh zero
+  differences, reference changes and accumulation resets. Rows include
+  snapshot age and the interval between histogram reads.
+
+### Fixed
+
+- Timing validation excludes the initial START marker, keeps real events
+  at tick one, checks session identity and bins signed delays at exact
+  8 ns increments.
+- PSD reports display losses and incomplete captures. Converted files
+  retain the acquisition continuity verdict when available.
 
 ## [0.10.0] — 2026-12-15
 

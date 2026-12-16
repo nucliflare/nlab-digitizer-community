@@ -13,6 +13,18 @@ import yaml
 log = logging.getLogger(__name__)
 
 
+def capture_measurement(path: Path) -> Mapping[str, Any]:
+    """Return saved per-channel metadata, without inferring identity from filenames."""
+    measurement = _capture_configuration(path).get("measurement")
+    return measurement if isinstance(measurement, Mapping) else {}
+
+
+def capture_session_id(path: Path) -> str | None:
+    session = capture_measurement(path).get("coincidence")
+    value = session.get("session_id") if isinstance(session, Mapping) else None
+    return value if isinstance(value, str) and value else None
+
+
 def capture_connection(path: Path) -> Mapping[str, Any]:
     """Resolve the measured flat channel against the saved board topology."""
     configuration = _capture_configuration(Path(path))

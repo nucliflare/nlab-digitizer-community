@@ -630,6 +630,14 @@ class CoincidenceAnalyzer:
             raise RuntimeError("coincidence pending-event limit exceeded; results are invalid")
         self._advance()
 
+    def finish_channel(self, channel: int) -> None:
+        """Advance an exhausted file's watermark while the other file still has data.
+
+        Offline readers know EOF independently. Without this proof, a long tail
+        would accumulate unresolved events until the pending-event limit.
+        """
+        self._watermark[channel] = (1 << 64) * COARSE_TICK_Q + 256 * ADC_SAMPLE_Q + 1
+
     def finish(self) -> None:
         """Finalize only after both producer streams have stopped and drained."""
         terminal = (1 << 64) * COARSE_TICK_Q + 256 * ADC_SAMPLE_Q + 1

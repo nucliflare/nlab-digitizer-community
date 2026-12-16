@@ -310,6 +310,32 @@ def colors() -> ThemeColors:
     return _active
 
 
+def external_table_style() -> str:
+    """Local styling for the two register tables in External."""
+    # Keep the actual checkbox as the cell widget. Qt uses this indicator
+    # geometry for both painting and mouse hit testing.
+    checks = """
+QCheckBox { spacing: 0px; }
+QCheckBox::indicator { subcontrol-origin: content; subcontrol-position: center; }
+"""
+    c = colors()
+    if c.mode is ThemeMode.CLASSIC:
+        return checks
+    return checks + f"""
+QTableWidget {{ border: none; }}
+QTableWidget::item {{ padding: 0px 4px; border: none; }}
+QHeaderView::section {{
+    background: {c.bg_raised}; color: {c.text}; font-weight: 600;
+    border: none; border-bottom: 1px solid {c.line}; padding: 4px 6px;
+}}
+QHeaderView::section:first {{ border-top-left-radius: 5px; }}
+QHeaderView::section:last {{ border-top-right-radius: 5px; }}
+QAbstractSpinBox {{ margin: 2px 3px; border: 1px solid {c.line}; padding: 1px 5px; }}
+QAbstractSpinBox:hover {{ border-color: {c.line_strong}; }}
+QAbstractSpinBox:focus {{ border-color: {c.focus}; }}
+"""
+
+
 # --- Splash ---------------------------------------------------------------------
 @dataclass(frozen=True)
 class SplashStyle:

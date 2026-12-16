@@ -327,15 +327,19 @@ def test_file_menu_and_handler_convert_without_hardware(
     _capture(src, _events(1, 2).tobytes())
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(src), ""))
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(dst), ""))
-    information = Mock()
-    monkeypatch.setattr(QMessageBox, "information", information)
     ui.actionConvertToRoot.triggered.connect(
         lambda: MainAppWindow._on_convert_to_root(cast(MainAppWindow, window)),
     )
     ui.actionConvertToRoot.trigger()
+    dialog = window.findChild(RootConversionDialog)
+    assert dialog is not None and not dialog.isModal()
+    ui.actionConvertToRoot.trigger()
+    assert window.findChildren(RootConversionDialog) == [dialog]
+    qtbot.waitUntil(lambda: window.findChild(QMessageBox) is not None)
     assert dst.exists()
-    information.assert_called_once()
-    assert "2 list-mode events" in information.call_args.args[2]
+    notices = window.findChildren(QMessageBox)
+    assert len(notices) == 1 and not notices[0].isModal()
+    assert "2 list-mode events" in notices[0].text()
 
 
 @pytest.mark.parametrize("stage", ["source", "destination", "invalid"])
@@ -350,13 +354,13 @@ def test_menu_cancel_and_conversion_error_paths(
     save_dialog = Mock(return_value=("" if stage == "destination" else str(dst), ""))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", open_dialog)
     monkeypatch.setattr(QFileDialog, "getSaveFileName", save_dialog)
-    critical, information = Mock(), Mock()
-    monkeypatch.setattr(QMessageBox, "critical", critical)
-    monkeypatch.setattr(QMessageBox, "information", information)
     MainAppWindow._on_convert_to_root(cast(MainAppWindow, window))
+    if stage == "invalid":
+        qtbot.waitUntil(lambda: window.findChild(QMessageBox) is not None)
     assert not dst.exists()
-    assert critical.call_count == (1 if stage == "invalid" else 0)
-    information.assert_not_called()
+    notices = window.findChildren(QMessageBox)
+    assert len(notices) == (1 if stage == "invalid" else 0)
+    assert all(item.icon() == QMessageBox.Icon.Critical for item in notices)
     if stage == "source":
         save_dialog.assert_not_called()
 

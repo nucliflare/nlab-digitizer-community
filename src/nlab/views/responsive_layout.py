@@ -533,6 +533,9 @@ def configure_global_layout(view: QWidget, ui: Ui_GlobalView) -> None:
 def configure_external_layout(view: QWidget, ui: Ui_ExternalDeviceView) -> None:
     del view
     _compact_forms((ui.formMonitoring,))
+    for layout in (ui.layoutSettings, ui.layoutTelemetry):
+        layout.setContentsMargins(6, 3, 6, 3)
+    ui.verticalSpacer.changeSize(0, 0, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
     scroll = _wrap_layout(ui.horizontalLayout, ui.controlLayout, "externalControlScroll")
     # Includes the compact table/group margins and the vertical scroll bar, so
     # the control pane does not introduce a second, horizontal scroll bar.
